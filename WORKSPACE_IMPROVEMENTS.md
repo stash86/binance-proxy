@@ -56,11 +56,11 @@ Reviewed `ac0c0df` on 2026-12-19. This report covers the Go services, HTTP handl
 
 ### BPX-06 · Restrict restart access and drain both listeners
 
-**Reproduced with a mock process exit.** The default address binds all interfaces. Any client with access can request a restart through GET. After three simulated seconds the sibling listener still returned 200. At five seconds the handler requested exit code 1 while the parent context was still active. Both servers skip the normal shutdown path. Without a supervisor the process stays down.
+**Fixed locally on 2026-12-19.** Restart is disabled by default. Setting `BPX_RESTART_TOKEN` enables authenticated `POST /restart` on each enabled listener. Main handles one shared request, drains both HTTP servers concurrently for up to five seconds, then exits with code 1 for the supervisor. See [restart configuration](README.md#-restart-endpoint).
 
-Make restart an opt-in administrative action behind access control. Use POST in line with [HTTP safe-method semantics](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.1). Route one restart signal to main, drain both listeners, then exit according to the supervisor policy. Test access denial and simultaneous restart requests with in-flight work.
+**Regression coverage.** Tests reject disabled, unauthenticated and wrong-method requests. Two simultaneous authorized requests receive HTTP 202 while both listeners stop accepting connections and finish existing work. Tests also cover forced closure at the drain deadline and normal signal shutdown. Isolated process checks with Binance downloads disabled verified exit code 1 for restart and 0 for SIGTERM.
 
-`internal/handler/handler.go:46-55` · `internal/handler/handler.go:467-511` · `cmd/binance-proxy/main.go:49-77` · `cmd/binance-proxy/main.go:176-187` · `README.md:201-206` · `README.md:463-466`
+`internal/handler/restart.go` · `internal/handler/handler.go:79-106` · `cmd/binance-proxy/main.go:35-108` · `cmd/binance-proxy/main.go:212-223` · `internal/handler/restart_test.go` · `cmd/binance-proxy/shutdown_test.go`
 
 ## Data quality and recovery
 

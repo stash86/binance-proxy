@@ -25,10 +25,7 @@ Once running, you can check the proxy status at:
 - SPOT: `http://localhost:8090/status`  
 - FUTURES: `http://localhost:8091/status`
 
-And restart the service remotely at:
-
-- SPOT: `http://localhost:8090/restart`
-- FUTURES: `http://localhost:8091/restart`
+The [restart endpoint](#-restart-endpoint) is disabled by default. Enable it only when a process supervisor will relaunch the proxy.
 
 ### 🐳 Docker-way to quick start
 
@@ -201,31 +198,26 @@ watch -n 5 "curl -s http://localhost:8090/status | jq"
 
 ## 🔄 Restart Endpoint
 
-The proxy includes a restart endpoint for remote service management:
+Set `BPX_RESTART_TOKEN` in the proxy's environment before startup to enable `POST /restart` on each enabled listener. Use a dedicated high-entropy secret from your secret store. An unset or blank value leaves the endpoint disabled (HTTP 404). There is no command-line option for the token.
 
-### 🚀 Accessing the Restart
+**Configure a supervisor first.** An accepted request shuts down the entire process. The proxy exits with code 1 so a supervisor configured to restart on failure can relaunch it. Without a supervisor it stays stopped. A normal, successful shutdown by OS signal exits with code 0.
 
-- **SPOT markets**: `http://localhost:8090/restart`
-- **FUTURES markets**: `http://localhost:8091/restart`
+For a local request, make the same secret available to the operator's shell. This example passes the authorization header to curl through standard input.
 
-### ⚡ Restart Response
-
-```json
-{
-  "message": "Restart initiated",
-  "status": "success",
-  "class": "SPOT",
-  "timestamp": "2025-06-15T12:45:30Z",
-  "warning": "Service will restart in 2 seconds. This will interrupt all active connections."
-}
+```bash
+printf 'Authorization: Bearer %s\n' "${BPX_RESTART_TOKEN:?Set the restart token}" | \
+  curl --request POST --header @- http://127.0.0.1:8090/restart
 ```
 
-### 🔧 How It Works
+Use port 8091 for the default Futures listener. Both ports control the same process. The proxy binds to all interfaces and serves plain HTTP. Restrict access to trusted administrators and use a protected [TLS connection](https://www.rfc-editor.org/rfc/rfc6750.html#section-5.3) for remote administration. Keep the token out of URLs.
 
-1. **Immediate response** sent to confirm restart initiation
-2. **2-second delay** to ensure response is delivered
-3. **Graceful shutdown** of the current process
-4. **Automatic restart** (requires process manager or Docker restart policy)
+| Request | Result |
+| --- | --- |
+| Method other than POST on an enabled endpoint | HTTP 405 with `Allow: POST` |
+| Missing, incorrect or duplicate authorization header | HTTP 401 |
+| POST with one valid `Authorization: Bearer <token>` header | HTTP 202 with `{"status":"restart_requested"}` |
+
+Simultaneous authorized requests trigger one shutdown. All enabled listeners stop accepting connections and [drain active HTTP requests](https://pkg.go.dev/net/http#Server.Shutdown) concurrently for up to five seconds. The proxy then closes any remaining connections and stops market workers. Restart time depends on the supervisor. The new process starts with empty caches.
 
 ### 🐳 Docker Setup for Automatic Restart
 
@@ -239,7 +231,9 @@ services:
     ports:
       - "8090:8090"
       - "8091:8091"
-    restart: unless-stopped  # Enables automatic restart on crash/manual restart
+    environment:
+      - BPX_RESTART_TOKEN  # Optional. Pass through from the deployment environment.
+    restart: unless-stopped
 ```
 
 #### **Advanced Setup with Health Monitoring**
@@ -304,7 +298,7 @@ services:
 
 **Basic Setup:**
 
-- ✅ **Manual restart** via `/restart` endpoint works
+- ✅ **Manual restart** via authenticated POST when `BPX_RESTART_TOKEN` is configured
 - ✅ **Automatic restart** if container crashes
 - ✅ **Survives Docker daemon restarts**
 
@@ -482,23 +476,6 @@ chmod +x restart-loop.sh
 nohup ./restart-loop.sh > proxy.log 2>&1 &
 ```
 
-### ⚠️ Important Notes
-
-- **Security**: No authentication required - restrict network access in production
-- **Scope**: Restarting either port restarts the entire service (both SPOT and FUTURES)
-- **Downtime**: Expect 10-15 seconds total restart time
-- **Fresh State**: Complete reset of connections, caches, and statistics
-
-### 🔧 Restart Usage Examples
-
-```bash
-# Restart from command line
-curl http://localhost:8090/restart
-
-# Or simply visit in browser:
-# http://localhost:8090/restart
-```
-
 ## ⚙️ Commands & Options
 
 The following parameters are available to control the behavior of **binance-proxy**:
@@ -517,6 +494,7 @@ binance-proxy [OPTION]
 | `-s`   |`$BPX_DISABLE_SPOT`| Disables proxy for **SPOT** markets. | `bool` | `false` | No        |
 | `-f`   |`$BPX_DISABLE_FUTURES`| Disables proxy for **FUTURES** markets. | `bool` | `false` | No        |
 | `-a`   |`$BPX_ALWAYS_SHOW_FORWARDS`| Always show requests forwarded via REST even if verbose is disabled | `bool` | `false` | No        |
+| Environment only | `$BPX_RESTART_TOKEN` | Enables authenticated POST to `/restart` on all enabled listeners. | `string` | Unset (disabled) | No |
 
 Instead of using command line switches environment variables can be used, there are several ways how those can be implemented. For example `.env` files could be used in combination with `docker-compose`.
 

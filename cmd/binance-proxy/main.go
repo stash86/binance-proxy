@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	stdlog "log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -31,46 +32,82 @@ const (
 	maxTCPPort             = 65535
 )
 
-func startProxy(ctx context.Context, port int, class service.Class, disableFakeKline bool, alwaysShowForwards bool) {
-	if err := serveProxy(ctx, port, class, disableFakeKline, alwaysShowForwards, os.Stderr); err != nil {
-		log.Fatalf("%s websocket proxy stopped with error: %s.", class, err)
-	}
+var errRestart = errors.New("restart requested")
+
+type proxyListener struct {
+	server   *http.Server
+	listener net.Listener
 }
 
-func serveProxy(ctx context.Context, port int, class service.Class, disableFakeKline bool, alwaysShowForwards bool, errorWriter io.Writer) error {
-	srv := newProxyServer(proxyAddress(port), newProxyMux(ctx, class, disableFakeKline, alwaysShowForwards), errorWriter)
+func runProxies(ctx context.Context, cfg Config, restart *handler.Restart) error {
+	// Keep the market services alive until in-flight HTTP requests have drained.
+	workers, stopWorkers := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopWorkers()
 
-	log.Infof("%s websocket proxy starting on port %d.", class, port)
-	errC := make(chan error, 1)
-	go func() {
-		errC <- srv.ListenAndServe()
-	}()
+	var proxies []proxyListener
+	for _, market := range []struct {
+		class    service.Class
+		port     int
+		disabled bool
+	}{
+		{service.SPOT, cfg.SpotAddress, cfg.DisableSpot},
+		{service.FUTURES, cfg.FuturesAddress, cfg.DisableFutures},
+	} {
+		if market.disabled {
+			continue
+		}
+		addr := proxyAddress(market.port)
+		listener, err := net.Listen("tcp", addr)
+		if err != nil {
+			return fmt.Errorf("%s listener: %w", market.class, err)
+		}
+		defer listener.Close() // Also clean up on failure to bind the next market.
+		mux := http.NewServeMux()
+		mux.HandleFunc("/", handler.NewHandler(workers, market.class, !cfg.DisableFakeKline, cfg.AlwaysShowForwards, restart))
+		proxies = append(proxies, proxyListener{newProxyServer(addr, mux, os.Stderr), listener})
+		log.Infof("%s websocket proxy listening on %s.", market.class, listener.Addr())
+	}
+	return serveProxies(ctx, restart.Requested(), proxies)
+}
+
+func serveProxies(ctx context.Context, restart <-chan struct{}, proxies []proxyListener) error {
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	var wg sync.WaitGroup
+	for _, proxy := range proxies {
+		wg.Go(func() {
+			if err := proxy.server.Serve(proxy.listener); !errors.Is(err, http.ErrServerClosed) {
+				stop(err)
+			}
+		})
+	}
 
 	select {
-	case err := <-errC:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
+	case <-restart:
+		stop(errRestart)
 	case <-ctx.Done():
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), proxyShutdownTimeout)
+	log.Info("Draining proxy listeners.")
+	drain, cancel := context.WithTimeout(context.Background(), proxyShutdownTimeout)
 	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
+	errs := make([]error, len(proxies))
+	for i, proxy := range proxies {
+		wg.Go(func() {
+			if err := proxy.server.Shutdown(drain); err != nil {
+				errs[i] = fmt.Errorf("shutdown %s: %w", proxy.server.Addr, err)
+				_ = proxy.server.Close()
+			}
+		})
+	}
+	wg.Wait()
+	if err := errors.Join(errs...); err != nil {
 		return err
 	}
-
-	if err := <-errC; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	if cause := context.Cause(ctx); !errors.Is(cause, context.Canceled) {
+		return cause
 	}
 	return nil
-}
-
-func newProxyMux(ctx context.Context, class service.Class, disableFakeKline bool, alwaysShowForwards bool) *http.ServeMux {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", handler.NewHandler(ctx, class, !disableFakeKline, alwaysShowForwards))
-	return mux
 }
 
 func proxyAddress(port int) string {
@@ -131,11 +168,10 @@ type Config struct {
 }
 
 var (
-	config      Config
-	parser             = flags.NewParser(&config, flags.Default)
-	Version     string = "1.0.5"
-	Buildtime   string = "2026-06-30"
-	ctx, cancel        = context.WithCancel(context.Background())
+	config    Config
+	parser           = flags.NewParser(&config, flags.Default)
+	Version   string = "1.0.5"
+	Buildtime string = "2026-06-30"
 )
 
 func main() {
@@ -173,26 +209,17 @@ func main() {
 		log.Infof("Always show forwards is enabled, all API requests, that can't be served from websockets cached will be logged.")
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
 	go handleSignal(cancel)
-
-	var wg sync.WaitGroup
-	if !config.DisableSpot {
-		startProxyAsync(&wg, ctx, config.SpotAddress, service.SPOT, config.DisableFakeKline, config.AlwaysShowForwards)
+	restart := handler.NewRestart(os.Getenv("BPX_RESTART_TOKEN"))
+	err := runProxies(ctx, config, restart)
+	if errors.Is(err, errRestart) {
+		log.Info("Restart requested. Exiting for the process supervisor.")
+		os.Exit(1)
 	}
-	if !config.DisableFutures {
-		startProxyAsync(&wg, ctx, config.FuturesAddress, service.FUTURES, config.DisableFakeKline, config.AlwaysShowForwards)
+	if err != nil {
+		log.Fatal(err)
 	}
-	<-ctx.Done()
-	log.Info("shutdown signal received, aborting ...")
-	wg.Wait()
-}
-
-func startProxyAsync(wg *sync.WaitGroup, ctx context.Context, port int, class service.Class, disableFakeKline bool, alwaysShowForwards bool) {
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		startProxy(ctx, port, class, disableFakeKline, alwaysShowForwards)
-	}()
 }
 
 func installLogcacheHooks() {

@@ -45,14 +45,15 @@ func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) {
 	return f(r)
 }
 
-func NewHandler(ctx context.Context, class service.Class, enableFakeKline bool, alwaysShowForwards bool) func(w http.ResponseWriter, r *http.Request) {
+func NewHandler(ctx context.Context, class service.Class, enableFakeKline bool, alwaysShowForwards bool, restart *Restart) http.HandlerFunc {
 	handler := &Handler{
+		ctx:                ctx,
+		restart:            restart,
 		srv:                service.NewService(ctx, class),
 		class:              class,
 		enableFakeKline:    enableFakeKline,
 		alwaysShowForwards: alwaysShowForwards,
 	}
-	handler.ctx, handler.cancel = context.WithCancel(ctx)
 
 	return handler.Router
 }
@@ -63,12 +64,11 @@ type marketService interface {
 	Ticker(symbol string) *service.Ticker24hr
 	ExchangeInfo() []byte
 	KlineStatus() service.KlineStatus
-	Stop()
 }
 
 type Handler struct {
-	ctx    context.Context
-	cancel context.CancelFunc
+	ctx     context.Context
+	restart *Restart
 
 	class              service.Class
 	srv                marketService
@@ -90,9 +90,15 @@ func (s *Handler) Router(w http.ResponseWriter, r *http.Request) {
 		s.klineStatus(w, r)
 
 	case "/restart":
-		s.restart(w, r)
+		s.restart.ServeHTTP(w, r)
+		return // Never log query parameters from the administrative endpoint.
 
 	default:
+		if strings.HasPrefix(r.URL.Path, "/restart/") {
+			// Keep administrative requests and their credentials off the upstream.
+			http.NotFound(w, r)
+			return
+		}
 		s.marketRequest(w, r)
 	}
 	duration := time.Since(start)
@@ -543,51 +549,4 @@ func (s *Handler) status(w http.ResponseWriter) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(response)
-}
-
-func (s *Handler) restart(w http.ResponseWriter, r *http.Request) {
-	// Security check - only allow GET requests
-	if r.Method != http.MethodGet {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		w.Write([]byte(`{"error": "only GET method allowed", "status": "failed"}`))
-		return
-	}
-
-	log.Warnf("RESTART requested from %s for class %s", r.RemoteAddr, s.class)
-
-	// Send immediate response before restart
-	w.Header().Set("Content-Type", "application/json")
-	response := map[string]interface{}{
-		"message":   "Restart initiated",
-		"status":    "success",
-		"class":     string(s.class),
-		"timestamp": time.Now().Format(time.RFC3339),
-		"warning":   "Service will restart in 2 seconds. This will interrupt all active connections.",
-	}
-
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		log.Errorf("Failed to encode restart response: %v", err)
-	}
-
-	// Flush the response to ensure it's sent
-	if flusher, ok := w.(http.Flusher); ok {
-		flusher.Flush()
-	}
-
-	// Give the response time to be sent
-	go func() {
-		time.Sleep(2 * time.Second)
-		log.Warnf("Executing restart for class %s...", s.class)
-
-		// Cancel the context to trigger graceful shutdown
-		s.cancel()
-		if s.srv != nil {
-			s.srv.Stop()
-		}
-
-		// Give some time for graceful shutdown, then force exit
-		time.Sleep(3 * time.Second)
-		log.Fatalf("Force restart for class %s", s.class)
-	}()
 }
