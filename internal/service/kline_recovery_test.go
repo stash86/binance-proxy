@@ -3,8 +3,11 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -49,6 +52,150 @@ func klineRESTResponse(t *testing.T, req *http.Request, candles ...*Kline) *http
 	}
 	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
 		Body: io.NopCloser(strings.NewReader(string(body))), Request: req}
+}
+
+func TestKlineHistoryHonorsRateLimits(t *testing.T) {
+	for _, class := range []Class{SPOT, FUTURES} {
+		for _, tc := range []struct {
+			name       string
+			status     int
+			retryAfter string
+		}{
+			{"429", http.StatusTooManyRequests, "73"},
+			{"418", http.StatusTeapot, "73"},
+			{"418 body expiry", http.StatusTeapot, ""},
+		} {
+			t.Run(string(class)+"/"+tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					srv := NewKlinesSrv(context.Background(), newSymbolInterval(class, "BTCUSDT", "1m"))
+					defer srv.Stop()
+					// Distinguish the upstream deadline from both default wait times.
+					until := time.Now().Add(73 * time.Second)
+					body := `{"code":-1003,"msg":"Too many requests"}`
+					if tc.retryAfter == "" {
+						until = until.Add(321 * time.Millisecond)
+						body = fmt.Sprintf(`{"code":-1003,"msg":"IP banned until %d"}`, until.UnixMilli())
+					}
+					original := &trackingReadCloser{Reader: strings.NewReader(body)}
+					calls := 0
+					useKlineTestREST(t, func(req *http.Request) (*http.Response, error) {
+						calls++
+						if calls == 1 {
+							header := make(http.Header)
+							header.Set("X-MBX-USED-WEIGHT-1M", "456")
+							if tc.retryAfter != "" {
+								header.Set("Retry-After", tc.retryAfter)
+							}
+							return &http.Response{Request: req, StatusCode: tc.status, Header: header, Body: original}, nil
+						}
+						if time.Now().Before(until) {
+							t.Fatalf("history retried %s before the deadline", time.Until(until))
+						}
+						k, _, _ := klineFromWSEvent(newFuturesKlineEvent(time.Now().UnixMilli(), "105.00"))
+						return klineRESTResponse(t, req, k), nil
+					})
+
+					srv.initKlineData(srv.ctx)
+					bd := GetBanDetector()
+					if blocked, got := bd.GetBanStatus(class); !blocked || !got.Equal(until) {
+						t.Fatalf("blocked=%v until %v, want a block until %v", blocked, got, until)
+					}
+					if used, _, _ := bd.GetWeightInfo(class); used != 456 || !original.closed {
+						t.Fatalf("used weight=%d, response body closed=%v", used, original.closed)
+					}
+					other := FUTURES
+					if class == FUTURES {
+						other = SPOT
+					}
+					if bd.IsBanned(other) {
+						t.Fatalf("%s history incorrectly blocked %s", class, other)
+					}
+					// New events can trigger bootstrap again, including on a replacement socket.
+					for time.Until(until) > time.Second {
+						time.Sleep(time.Second)
+						srv.initKlineData(srv.ctx)
+					}
+					time.Sleep(time.Until(until) - time.Millisecond)
+					srv.initKlineData(srv.ctx)
+					if calls != 1 || srv.klinesList != nil {
+						t.Fatalf("history during block: calls=%d snapshot=%v", calls, srv.klinesArr)
+					}
+					time.Sleep(time.Millisecond)
+					srv.initKlineData(srv.ctx)
+					if calls != 2 || len(srv.klinesArr) != 1 || bd.IsBanned(class) {
+						t.Fatalf("history did not recover at deadline: calls=%d snapshot=%v", calls, srv.klinesArr)
+					}
+				})
+			})
+		}
+	}
+}
+
+func TestKlineHistoryRechecksBlockAfterRateWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewKlinesSrv(context.Background(), newSymbolInterval(FUTURES, "BTCUSDT", "1m"))
+		defer srv.Stop()
+		useKlineTestREST(t, func(req *http.Request) (*http.Response, error) {
+			t.Fatal("queued history request reached the transport during a block")
+			return nil, nil
+		})
+		FuturesLimiter = rate.NewLimiter(rate.Every(time.Second), 5)
+		FuturesLimiter.AllowN(time.Now(), 5)
+		bd := GetBanDetector()
+		time.AfterFunc(time.Second, func() {
+			bd.CheckResponse(FUTURES, &http.Response{StatusCode: http.StatusTooManyRequests}, nil)
+		})
+		srv.initKlineData(srv.ctx)
+		if !bd.IsBanned(FUTURES) || srv.klinesList != nil {
+			t.Fatal("expected blocked history after waiting for capacity")
+		}
+	})
+}
+
+func TestKlineHistoryPublishesSuccessBeforeWeightBackoff(t *testing.T) {
+	for class, weight := range map[Class]int{SPOT: 1100, FUTURES: 2300} {
+		t.Run(string(class), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := NewKlinesSrv(context.Background(), newSymbolInterval(class, "BTCUSDT", "1m"))
+				defer srv.Stop()
+				calls := 0
+				useKlineTestREST(t, func(req *http.Request) (*http.Response, error) {
+					calls++
+					k, _, _ := klineFromWSEvent(newFuturesKlineEvent(time.Now().UnixMilli(), "105.00"))
+					resp := klineRESTResponse(t, req, k)
+					resp.Header.Set("X-MBX-USED-WEIGHT-1M", strconv.Itoa(weight))
+					return resp, nil
+				})
+				srv.initKlineData(srv.ctx)
+				if len(srv.klinesArr) != 1 || srv.klinesArr[0].Close != "105.00" {
+					t.Fatal("weight backoff discarded successful history")
+				}
+				srv.initKlineData(srv.ctx)
+				if calls != 1 || !GetBanDetector().IsBanned(class) {
+					t.Fatalf("expected weight backoff after one download, got %d calls", calls)
+				}
+			})
+		})
+	}
+}
+
+func TestKlineHistoryCountsTransportErrorsOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewKlinesSrv(context.Background(), newSymbolInterval(SPOT, "BTCUSDT", "1m"))
+		defer srv.Stop()
+		calls := 0
+		useKlineTestREST(t, func(req *http.Request) (*http.Response, error) {
+			calls++
+			if calls > 5 {
+				t.Fatal("expected a local block after five connection errors")
+			}
+			return nil, errors.New("connection refused")
+		})
+		srv.initKlineData(srv.ctx)
+		if calls != 5 || !GetBanDetector().IsBanned(SPOT) {
+			t.Fatalf("expected one error per attempt, got %d attempts before backoff", calls)
+		}
+	})
 }
 
 func TestKlineBootstrapWaitsForNewerEvent(t *testing.T) {

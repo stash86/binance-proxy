@@ -213,9 +213,9 @@ func (bd *BanDetector) parseBanExpiryNonDestructive(resp *http.Response) time.Ti
 	matches := banExpiryRegexp.FindStringSubmatch(msg)
 	if len(matches) > 1 {
 		if timestamp, err := strconv.ParseInt(matches[1], 10, 64); err == nil {
-			// Convert milliseconds to seconds if needed
+			// Preserve the full ban deadline when Binance includes milliseconds.
 			if timestamp > 9999999999 {
-				timestamp = timestamp / 1000
+				return time.UnixMilli(timestamp)
 			}
 			return time.Unix(timestamp, 0)
 		}

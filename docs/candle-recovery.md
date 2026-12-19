@@ -28,7 +28,14 @@ Missing candles and missed final updates also trigger history repair.
 Retry delays grow through 2, 4, 8, 16, 32, and 60 seconds, with each wait randomly
 chosen between half and all of that delay. The sequence resets only after a
 minute of continuously healthy delivery, rather than after a successful
-handshake. History-download retries use the same delay policy.
+handshake. History downloads use the same delays for transient failures.
+
+History downloads share the market's REST rate-limit detector. HTTP 418 and
+429 responses pause further downloads until the `Retry-After` deadline. For a
+418 without that header, the detector checks the response body for a ban
+expiry. The pause survives WebSocket reconnects. Once it expires, the next
+valid event can trigger a new download. A successful download that reaches
+the local weight threshold still supplies history for WebSocket confirmation.
 
 Initial candle connections and reconnects share an allowance of one attempt
 every 1.5 seconds per market type, per process, with an initial burst of one.

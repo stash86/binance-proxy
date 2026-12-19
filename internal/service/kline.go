@@ -188,6 +188,33 @@ func (s *KlinesSrv) connect(ctx context.Context) (doneC, stopC chan struct{}, er
 	}
 }
 
+// The SDK turns HTTP errors into API errors and discards the response headers.
+// Observe each exchange here, while the detector can still inspect the body.
+type klineTransport struct {
+	base     http.RoundTripper
+	class    Class
+	detector *BanDetector
+}
+
+func (t klineTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if resp != nil || req.Context().Err() == nil {
+		t.detector.CheckResponse(t.class, resp, err)
+	}
+	return resp, err
+}
+
+func klineHTTPClient(base *http.Client, class Class, detector *BanDetector) *http.Client {
+	// Both SDKs default to the process-wide client. Wrap a private copy.
+	client := *base
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	client.Transport = klineTransport{base: transport, class: class, detector: detector}
+	return &client
+}
+
 // Bootstrap is scoped to one connection, including its REST retries. The first
 // event only triggers bootstrap; it must not overwrite a newer REST snapshot.
 func (s *KlinesSrv) initKlineData(ctx context.Context) {
@@ -203,7 +230,8 @@ func (s *KlinesSrv) initKlineData(ctx context.Context) {
 		if err := RateWait(ctx, s.si.Class, http.MethodGet, path, url.Values{"limit": {"1000"}}); err != nil {
 			return
 		}
-		if ctx.Err() != nil {
+		// Another request may have triggered a block while we waited for capacity.
+		if ctx.Err() != nil || banDetector.IsBanned(s.si.Class) {
 			return
 		}
 
@@ -213,7 +241,9 @@ func (s *KlinesSrv) initKlineData(ctx context.Context) {
 		var err error
 		if s.si.Class == SPOT {
 			var klines []*spot.Kline
-			klines, err = spot.NewClient("", "").NewKlinesService().
+			client := spot.NewClient("", "")
+			client.HTTPClient = klineHTTPClient(client.HTTPClient, s.si.Class, banDetector)
+			klines, err = client.NewKlinesService().
 				Symbol(s.si.Symbol).Interval(s.si.Interval).Limit(klineHistoryLimit).Do(ctx)
 			for _, k := range klines {
 				if k != nil {
@@ -222,7 +252,9 @@ func (s *KlinesSrv) initKlineData(ctx context.Context) {
 			}
 		} else {
 			var klines []*futures.Kline
-			klines, err = futures.NewClient("", "").NewKlinesService().
+			client := futures.NewClient("", "")
+			client.HTTPClient = klineHTTPClient(client.HTTPClient, s.si.Class, banDetector)
+			klines, err = client.NewKlinesService().
 				Symbol(s.si.Symbol).Interval(s.si.Interval).Limit(klineHistoryLimit).Do(ctx)
 			for _, k := range klines {
 				if k != nil {
@@ -230,10 +262,14 @@ func (s *KlinesSrv) initKlineData(ctx context.Context) {
 				}
 			}
 		}
-		if ctx.Err() != nil || banDetector.CheckResponse(s.si.Class, nil, err) {
+		if ctx.Err() != nil {
 			return
 		}
 		if err != nil {
+			// Leave retries to the next event after the market's block expires.
+			if banDetector.IsBanned(s.si.Class) {
+				return
+			}
 			log.Errorf("%s %s@%s kline initialization via REST failed: %s.", s.si.Class, s.si.Symbol, s.si.Interval, err)
 			if !delay.DelayContextWithJitter(ctx) {
 				return

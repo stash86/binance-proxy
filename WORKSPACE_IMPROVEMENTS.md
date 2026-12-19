@@ -40,17 +40,17 @@ Reviewed `ac0c0df` on 2026-12-19. This report covers the Go services, HTTP handl
 
 ### BPX-04 · Honor rate limits during candle history downloads
 
-**Reproduced for Spot and Futures.** Mock 418 and 429 responses with `Retry-After: 60` and API error code -1003 left the detector unblocked. History downloads retried after 1–2 seconds. The SDK returns an error and the service passes a nil response to the detector, losing the status, weight and retry headers.
+**Fixed locally on 2026-12-19.** Spot and Futures candle downloads now pass each HTTP response to the market's detector before the SDK consumes it. A 418 or 429 pauses further history downloads. A successful high-weight response still supplies history. See [candle recovery](docs/candle-recovery.md).
 
-Observe the HTTP response in the SDK client's transport before the SDK consumes it. Feed it to the existing detector once and pause retries for the full [required wait](https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md#ip-limits). Use the existing REST fixture to assert zero further calls within the wait on both markets.
+**Regression coverage.** Mock 418 and 429 responses with `Retry-After: 73` previously triggered retries after 1–2 seconds. Tests now verify zero further calls throughout the wait and successful recovery at the deadline on both markets. They also cover millisecond ban deadlines in 418 bodies, requests queued behind the limiter, weight tracking and counting each connection error once.
 
-`internal/service/kline.go:200-248` · `internal/service/ban_detector.go:95-149` · `internal/service/kline_recovery_test.go:25-51`
+`internal/service/kline.go:191-278` · `internal/service/ban_detector.go:95-149` · `internal/service/ban_detector.go:212-220` · `internal/service/kline_recovery_test.go:57-199`
 
 ### BPX-05 · Keep rate-limit deadlines in force across concurrent requests
 
 **Reproduced.** A queued Spot request still reached the mock transport ten seconds into a 30-second block. A queued Futures history request also went out during a block. Separately, a 418 requiring 600 seconds followed by an in-flight 429 requiring one second shortened the block to one second for both markets.
 
-Recheck the market's block immediately after waiting for capacity in all three REST paths. Keep the latest applicable recovery deadline under the detector lock. Round positive retry durations up to whole seconds. Also cap the backoff exponent before shifting. In a direct test, the 34th consecutive escalation produced a negative duration.
+BPX-04 added the check after waiting for capacity in candle history downloads. Apply it to forwarding and exchange-info refreshes too. Keep the latest applicable recovery deadline under the detector lock. Round positive retry durations up to whole seconds. Also cap the backoff exponent before shifting. In a direct test, the 34th consecutive escalation produced a negative duration.
 
 `internal/handler/handler.go:204-211` · `internal/handler/handler.go:247-270` · `internal/service/kline.go:203-224` · `internal/service/exchangeinfo.go:144-175` · `internal/service/ban_detector.go:313-348`
 
