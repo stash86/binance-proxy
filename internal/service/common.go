@@ -1,6 +1,9 @@
 package service
 
-import "time"
+import (
+	"binance-proxy/internal/tool"
+	"time"
+)
 
 type Class string
 
@@ -47,4 +50,10 @@ type symbolInterval struct {
 
 func newSymbolInterval(class Class, symbol, interval string) *symbolInterval {
 	return &symbolInterval{Class: class, Symbol: symbol, Interval: interval}
+}
+
+func newStreamRetryDelay() *tool.DelayIterator {
+	delay := tool.NewDelayIterator()
+	delay.SetDelayList([]time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, time.Minute})
+	return delay
 }

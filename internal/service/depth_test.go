@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	futures "github.com/adshao/go-binance/v2/futures"
 )
@@ -20,7 +21,7 @@ func TestDepthGetDepthReturnsCopy(t *testing.T) {
 	srv := NewDepthSrv(context.Background(), newSymbolInterval(FUTURES, "BTCUSDT", ""))
 	srv.wsHandlerFutures(&futures.WsDepthEvent{
 		LastUpdateID:    123,
-		Time:            456,
+		Time:            time.Now().UnixMilli(),
 		TransactionTime: 789,
 		Bids: []futures.Bid{
 			{Price: "100.00", Quantity: "1.25"},

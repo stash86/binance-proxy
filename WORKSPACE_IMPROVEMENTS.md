@@ -32,11 +32,11 @@ Reviewed `ac0c0df` on 2026-12-19. This report covers the Go services, HTTP handl
 
 ### BPX-03 · Expire stale depth, ticker and book data independently
 
-**Reproduced.** After one update, a read per minute kept both caches serving the same data for ten simulated minutes. A new ticker showing bid/ask 199/201 still returned 99.50/100.50 from the old book. Idle cleanup measures client activity, so frequent reads can keep a silent feed in use.
+**Fixed locally on 2026-12-19.** Depth and 24-hour ticker requests fall back to REST after 5 and 10 seconds respectively without fresh data. Book quotes expire after 5 seconds and cannot override a more recent ticker. Each feed reconnects independently after a stall. See [depth and ticker freshness](README.md#depth-and-ticker-freshness).
 
-Track the age of each feed separately. Fall back to REST when the primary snapshot expires, ignore stale book overrides, and reconnect on prolonged stalls. Use thresholds appropriate to each stream, including quiet markets. Test an open socket that stops delivering events while requests continue.
+**Regression coverage.** One read per minute for ten simulated minutes no longer keeps silent feeds fresh. A recovered ticker returns 199/201 even with an old 99.50/100.50 book. Tests also cover delayed events, open sockets that stop sending updates, late callbacks during reconnect and a quiet book alongside a healthy ticker.
 
-`internal/service/depth.go:101-109` · `internal/service/ticker.go:135-163` · `internal/service/service.go:125-128` · `internal/service/service.go:153-156`
+`internal/service/quote.go` · `internal/service/depth.go:59-95` · `internal/service/ticker.go:86-143` · `internal/service/quote_test.go`
 
 ### BPX-04 · Honor rate limits during candle history downloads
 
@@ -100,9 +100,9 @@ Validate the JSON object and expected symbols array before swapping the snapshot
 
 **Reproduced.** Decoding a cached response into the pinned SDK's `PriceChangeStats` gave empty `bidQty` and `askQty`, even though the book event contained both. The [full REST ticker](https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md#24hr-ticker-price-change-statistics) includes them.
 
-Return each quantity with its price from the same selected event. Test both the market-stat-only and fresh-book paths. Correct the README's claim that the book supplies `lastPrice`. The code takes it from the 24-hour ticker.
+Return each quantity with its price from the same selected event. Test both the market-stat-only and fresh-book paths. BPX-03 corrected the README's description of the source of `lastPrice`.
 
-`internal/service/ticker.go:42-62` · `internal/service/ticker.go:147-163` · `internal/service/ticker.go:185-191` · `internal/service/ticker.go:207-217` · `README.md:107`
+`internal/service/ticker.go:29-57` · `internal/service/ticker.go:86-143` · `README.md:107`
 
 ## Request handling and operations
 
@@ -148,11 +148,11 @@ Extend the existing weight table and its parameterized tests. Reuse the calculat
 
 ### BPX-16 · Pace reconnects for every feed
 
-**Code review.** Only candle dials use the connection limiter. Each Spot ticker opens two sockets, and depth opens another. Both loops reset their delay on a successful handshake. If the socket closes immediately each time, every retry starts at zero delay. The [Spot connection limit](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#websocket-limits) applies across streams on the IP.
+**Code review.** Only candle dials use the connection limiter. Each Spot ticker opens two sockets, and depth opens another. The [Spot connection limit](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#websocket-limits) applies across streams on the IP.
 
-Budget each dial, including both ticker connections. Reuse the existing jittered delay and sustained-health reset pattern. Test repeated immediate disconnects with a fake dialer, then verify that a sustained healthy run resets the delay.
+BPX-03 added jittered retry delays to depth and both ticker connections. Budget each dial with the connection limiter and verify that repeated immediate disconnects retain backoff until a sustained healthy run resets it.
 
-`internal/service/depth.go:61-83` · `internal/service/ticker.go:81-116` · `internal/service/limiter.go:23-35` · `internal/tool/iterator.go:9-13` · `internal/service/kline.go:85-118`
+`internal/service/quote.go:89-133` · `internal/service/limiter.go:23-35` · `internal/service/kline.go:84-110`
 
 ### BPX-17 · Keep signed query parameters out of logs
 

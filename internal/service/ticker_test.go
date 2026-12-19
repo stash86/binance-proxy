@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"testing"
+	"time"
 
 	spot "github.com/adshao/go-binance/v2"
 )
@@ -81,6 +82,7 @@ func TestTickerGetReturnsMarketStatPricesWithoutBookTicker(t *testing.T) {
 
 func newMarketStatEvent(last, bid, ask string) *spot.WsMarketStatEvent {
 	return &spot.WsMarketStatEvent{
+		Time:               time.Now().UnixMilli(),
 		Symbol:             "BTCUSDT",
 		PriceChange:        "1.00",
 		PriceChangePercent: "1.00",

@@ -1,10 +1,7 @@
 package service
 
 import (
-	"binance-proxy/internal/tool"
 	"context"
-	"strings"
-	"sync"
 	"time"
 
 	log "github.com/sirupsen/logrus"
@@ -13,22 +10,20 @@ import (
 )
 
 const (
-	tickerInitTimeout = 2 * time.Second
-	tickerStopTimeout = time.Second
+	tickerMaxAge       = 10 * time.Second
+	tickerStallTimeout = 30 * time.Second
+	bookMaxAge         = 5 * time.Second
+	// A quiet book sends no changes. Give it a longer reconnect window
+	// without extending the lifetime of its bid and ask overrides.
+	bookStallTimeout = 5 * time.Minute
 )
 
 type TickerSrv struct {
-	rw sync.RWMutex
-
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	initCtx  context.Context
-	initDone context.CancelFunc
-
+	ctx        context.Context
+	cancel     context.CancelFunc
 	si         *symbolInterval
-	ticker24hr *Ticker24hr
-	bookTicker *BookTicker
+	ticker24hr *quoteFeed[Ticker24hr]
+	bookTicker *quoteFeed[BookTicker]
 }
 
 type BookTicker struct {
@@ -64,147 +59,66 @@ type Ticker24hr struct {
 func NewTickerSrv(ctx context.Context, si *symbolInterval) *TickerSrv {
 	s := &TickerSrv{si: si}
 	s.ctx, s.cancel = context.WithCancel(ctx)
-	s.initCtx, s.initDone = context.WithCancel(context.Background())
-
+	s.ticker24hr = newQuoteFeed[Ticker24hr](s.ctx, tickerMaxAge, tickerStallTimeout)
+	s.bookTicker = newQuoteFeed[BookTicker](s.ctx, bookMaxAge, bookStallTimeout)
 	return s
 }
 
 func (s *TickerSrv) Start() {
-	go func() {
-		for d := tool.NewDelayIterator(); ; {
-			select {
-			case <-s.ctx.Done():
-				return
-			default:
-			}
-
-			s.clearTickers()
-
-			ticker24hrDoneC, ticker24hrstopC, err := s.connectTicker24hr()
-			if err != nil {
-				log.Errorf("%s %s ticker24hr websocket connection error: %s.", s.si.Class, s.si.Symbol, err)
-				if !d.DelayContext(s.ctx) {
-					return
-				}
-				continue
-			}
-
-			bookDoneC, bookStopC, err := s.connectTickerBook()
-			if err != nil {
-				s.stopWebsocket(ticker24hrstopC)
-				log.Errorf("%s %s bookTicker websocket connection error: %s.", s.si.Class, s.si.Symbol, err)
-				if !d.DelayContext(s.ctx) {
-					return
-				}
-				continue
-			}
-
-			log.Debugf("%s %s ticker24hr and bookTicker websocket connected.", s.si.Class, s.si.Symbol)
-			d.Reset()
-			select {
-			case <-s.ctx.Done():
-				s.stopWebsocket(bookStopC)
-				s.stopWebsocket(ticker24hrstopC)
-				return
-			case <-bookDoneC:
-				s.stopWebsocket(ticker24hrstopC)
-			case <-ticker24hrDoneC:
-				s.stopWebsocket(bookStopC)
-			}
-
-			log.Warnf("%s %s ticker24hr or bookTicker websocket disconnected, trying to reconnect.", s.si.Class, s.si.Symbol)
-			if !d.DelayContext(s.ctx) {
-				return
-			}
-		}
-	}()
+	go s.ticker24hr.run(s.si, "ticker24hr", s.connectTicker24hr)
+	go s.bookTicker.run(s.si, "bookTicker", s.connectTickerBook)
 }
 
 func (s *TickerSrv) Stop() {
 	s.cancel()
+	s.ticker24hr.invalidate()
+	s.bookTicker.invalidate()
 }
 
-func (s *TickerSrv) connectTickerBook() (doneC, stopC chan struct{}, err error) {
-	return spot.WsBookTickerServe(s.si.Symbol, s.wsHandlerBookTicker, s.errHandler)
+func (s *TickerSrv) connectTickerBook(onError func(error)) (doneC, stopC chan struct{}, err error) {
+	return spot.WsBookTickerServe(s.si.Symbol, s.wsHandlerBookTicker, onError)
 }
 
-func (s *TickerSrv) connectTicker24hr() (doneC, stopC chan struct{}, err error) {
-	return spot.WsMarketStatServe(s.si.Symbol, s.wsHandlerTicker24hr, s.errHandler)
+func (s *TickerSrv) connectTicker24hr(onError func(error)) (doneC, stopC chan struct{}, err error) {
+	return spot.WsMarketStatServe(s.si.Symbol, s.wsHandlerTicker24hr, onError)
 }
 
 func (s *TickerSrv) GetTicker() *Ticker24hr {
-	if !s.waitForInit() {
+	s.ticker24hr.waitForInit()
+	ticker, tickerAt := s.ticker24hr.snapshot()
+	if ticker == nil {
 		return nil
 	}
 
-	s.rw.RLock()
-	defer s.rw.RUnlock()
-
-	if s.ticker24hr == nil {
-		return nil
+	result := *ticker
+	if book, bookAt := s.bookTicker.snapshot(); book != nil && !bookAt.Before(tickerAt) {
+		result.BidPrice = book.BidPrice
+		result.AskPrice = book.AskPrice
 	}
-
-	bidPrice := s.ticker24hr.BidPrice
-	askPrice := s.ticker24hr.AskPrice
-	if s.bookTicker != nil {
-		bidPrice = s.bookTicker.BidPrice
-		askPrice = s.bookTicker.AskPrice
-	}
-
-	return &Ticker24hr{
-		Symbol:             s.ticker24hr.Symbol,
-		PriceChange:        s.ticker24hr.PriceChange,
-		PriceChangePercent: s.ticker24hr.PriceChangePercent,
-		WeightedAvgPrice:   s.ticker24hr.WeightedAvgPrice,
-		PrevClosePrice:     s.ticker24hr.PrevClosePrice,
-		LastPrice:          s.ticker24hr.LastPrice,
-		LastQty:            s.ticker24hr.LastQty,
-		BidPrice:           bidPrice,
-		AskPrice:           askPrice,
-		OpenPrice:          s.ticker24hr.OpenPrice,
-		HighPrice:          s.ticker24hr.HighPrice,
-		LowPrice:           s.ticker24hr.LowPrice,
-		Volume:             s.ticker24hr.Volume,
-		QuoteVolume:        s.ticker24hr.QuoteVolume,
-		OpenTime:           s.ticker24hr.OpenTime,
-		CloseTime:          s.ticker24hr.CloseTime,
-		FirstID:            s.ticker24hr.FirstID,
-		LastID:             s.ticker24hr.LastID,
-		Count:              s.ticker24hr.Count,
-	}
+	return &result
 }
 
 func (s *TickerSrv) wsHandlerBookTicker(event *spot.WsBookTickerEvent) {
-	if event == nil {
+	if event == nil || event.BestBidPrice == "" || event.BestAskPrice == "" {
 		return
 	}
 
-	s.rw.Lock()
-	defer s.rw.Unlock()
-
-	s.bookTicker = &BookTicker{
+	s.bookTicker.publish(&BookTicker{
 		Symbol:      event.Symbol,
 		BidPrice:    event.BestBidPrice,
 		BidQuantity: event.BestBidQty,
 		AskPrice:    event.BestAskPrice,
 		AskQuantity: event.BestAskQty,
-	}
+	}, 0)
 	log.Tracef("%s %s bookTicker websocket message received", s.si.Class, s.si.Symbol)
 }
 
 func (s *TickerSrv) wsHandlerTicker24hr(event *spot.WsMarketStatEvent) {
-	if event == nil {
+	if event == nil || event.Time <= 0 || event.LastPrice == "" {
 		return
 	}
 
-	s.rw.Lock()
-	defer s.rw.Unlock()
-
-	if s.ticker24hr == nil {
-		defer s.initDone()
-	}
-
-	s.ticker24hr = &Ticker24hr{
+	s.ticker24hr.publish(&Ticker24hr{
 		Symbol:             event.Symbol,
 		PriceChange:        event.PriceChange,
 		PriceChangePercent: event.PriceChangePercent,
@@ -224,62 +138,6 @@ func (s *TickerSrv) wsHandlerTicker24hr(event *spot.WsMarketStatEvent) {
 		FirstID:            event.FirstID,
 		LastID:             event.LastID,
 		Count:              event.Count,
-	}
+	}, event.Time)
 	log.Tracef("%s %s ticker24hr websocket message received", s.si.Class, s.si.Symbol)
-}
-
-func (s *TickerSrv) errHandler(err error) {
-	if err == nil {
-		return
-	}
-
-	msg := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(msg, "context canceled"):
-		log.Warnf("%s %s ticker websocket context canceled, will restart connection.", s.si.Class, s.si.Symbol)
-	case strings.Contains(msg, "use of closed network connection"):
-		log.Infof("%s %s ticker websocket closed by peer; reconnecting.", s.si.Class, s.si.Symbol)
-	default:
-		log.Errorf("%s %s ticker24hr websocket connection error: %s.", s.si.Class, s.si.Symbol, err)
-	}
-}
-
-func (s *TickerSrv) waitForInit() bool {
-	select {
-	case <-s.initCtx.Done():
-		return true
-	default:
-	}
-
-	timer := time.NewTimer(tickerInitTimeout)
-	defer timer.Stop()
-
-	select {
-	case <-s.initCtx.Done():
-		return true
-	case <-s.ctx.Done():
-		return false
-	case <-timer.C:
-		return false
-	}
-}
-
-func (s *TickerSrv) clearTickers() {
-	s.rw.Lock()
-	defer s.rw.Unlock()
-
-	s.ticker24hr = nil
-	s.bookTicker = nil
-}
-
-func (s *TickerSrv) stopWebsocket(stopC chan struct{}) {
-	if stopC == nil {
-		return
-	}
-
-	select {
-	case stopC <- struct{}{}:
-	case <-time.After(tickerStopTimeout):
-		log.Debugf("%s %s ticker websocket stop signal timed out.", s.si.Class, s.si.Symbol)
-	}
 }

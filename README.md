@@ -103,8 +103,8 @@ This example assumes, that `binance-proxy` is running on the same host as the co
 | Endpoint | Market | Purpose | Socket Update Interval | Comments |
 |----------|--------|---------|-----------------------|----------|
 | `/api/v3/klines`, `/fapi/v1/klines` | spot/futures | Kline/candlestick bars for a symbol | ~2s | Websocket is closed if there is no following request after `2 * interval_time` (e.g., a websocket for a symbol on `5m` timeframe is closed after 10 minutes).  Following requests for `klines` cannot be delivered from the websocket cache: - `limit` parameter is > 1000 - `startTime` or `endTime` have been specified |
-| `/api/v3/depth`, `/fapi/v1/depth` | spot/futures | Order Book (Depth) | 100ms | Websocket is closed if there is no following request after 2 minutes.  The `depth` endpoint serves only a maximum depth of 20. |
-| `/api/v3/ticker/24hr` | spot | 24hr ticker price change statistics | 2s/100ms (see comments) | Websocket is closed if there is no following request after 2 minutes.  For faster updates, the values for `lastPrice`, `bidPrice`, and `askPrice` are taken from the `bookTicker` which is updated in an interval of 100ms. |
+| `/api/v3/depth`, `/fapi/v1/depth` | spot/futures | Order book | 100 ms | The cache holds up to 20 levels per side. |
+| `/api/v3/ticker/24hr` | spot | 24-hour price change statistics | [1 s](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#individual-symbol-ticker-streams) | The ticker supplies `lastPrice`. A fresh [bookTicker](https://github.com/binance/binance-spot-api-docs/blob/master/web-socket-streams.md#individual-symbol-book-ticker-streams) can update `bidPrice` and `askPrice` between ticker events. |
 | `/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo` | spot/futures | Current exchange trading rules and symbol information | 60s (see comments) | `exchangeInfo` is fetched periodically via REST every 60 seconds. It is not a websocket endpoint but just being cached during runtime. |
 
 Use `/api/` paths on the Spot listener (default port 8090) and `/fapi/` paths on the Futures listener (default port 8091). A path on the wrong listener returns HTTP 400 with `market_mismatch` before any cache lookup or upstream request.
@@ -116,6 +116,18 @@ Only GET requests without a body that use the default JSON and millisecond forma
 - Spot 24-hour ticker accepts only `symbol`. Exchange info accepts no query parameters.
 
 Other requests on the correct listener use rate-limited REST forwarding to the corresponding Binance API. This includes filtered exchange info, `timeZone`, repeated parameters, explicit `X-MBX-TIME-UNIT` headers and [SBE responses](https://github.com/binance/binance-spot-api-docs/blob/master/faqs/sbe_faq.md).
+
+### Depth and ticker freshness
+
+Client reads keep the subscription open for two minutes after the last request. Only incoming updates refresh the data. Each feed reconnects independently after a period without usable updates.
+
+| Feed | Maximum age | When expired | Reconnect after |
+| --- | ---: | --- | ---: |
+| Spot or Futures depth | 5 s | Forward to REST | 30 s |
+| Spot 24-hour ticker | 10 s | Forward to REST, even if the book is fresh | 30 s |
+| Spot book ticker | 5 s | Use the 24-hour ticker's bid and ask | 5 min |
+
+The book updates only when the best bid or ask changes in price or quantity, so it has a longer reconnect window. A book quote received before the latest ticker cannot override it. The proxy checks local receipt time for every feed and also checks the exchange event time for Futures depth and the 24-hour ticker. Keep the host clock synchronized.
 
 ## 📊 Status Endpoint
 

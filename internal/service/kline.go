@@ -1,7 +1,6 @@
 package service
 
 import (
-	"binance-proxy/internal/tool"
 	"container/list"
 	"context"
 	"net/http"
@@ -83,7 +82,7 @@ func (s *KlinesSrv) Start() {
 // Waiting for doneC after cancellation also joins the SDK's synchronous callback.
 // A replacement connection must never share the cache with an old callback.
 func (s *KlinesSrv) run(connect func(context.Context) (chan struct{}, chan struct{}, error), waitConnection func(context.Context) error) {
-	delay := newKlineRetryDelay()
+	delay := newStreamRetryDelay()
 	defer s.clearKlineList()
 	for s.ctx.Err() == nil {
 		if err := waitConnection(s.ctx); err != nil {
@@ -109,12 +108,6 @@ func (s *KlinesSrv) run(connect func(context.Context) (chan struct{}, chan struc
 			return
 		}
 	}
-}
-
-func newKlineRetryDelay() *tool.DelayIterator {
-	delay := tool.NewDelayIterator()
-	delay.SetDelayList([]time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 32 * time.Second, time.Minute})
-	return delay
 }
 
 func (s *KlinesSrv) watchConnection(doneC <-chan struct{}, started time.Time) bool {
@@ -199,7 +192,7 @@ func (s *KlinesSrv) connect(ctx context.Context) (doneC, stopC chan struct{}, er
 // event only triggers bootstrap; it must not overwrite a newer REST snapshot.
 func (s *KlinesSrv) initKlineData(ctx context.Context) {
 	banDetector := GetBanDetector()
-	for delay := newKlineRetryDelay(); ctx.Err() == nil; {
+	for delay := newStreamRetryDelay(); ctx.Err() == nil; {
 		if banDetector.IsBanned(s.si.Class) {
 			return
 		}
