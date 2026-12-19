@@ -338,6 +338,16 @@ func (s *Handler) reverseProxy(w http.ResponseWriter, r *http.Request) {
 				if resp.Body != nil {
 					resp.Body.Close()
 				}
+				// The upstream encoding, validators and trailers describe the discarded body.
+				for _, name := range []string{
+					"Content-Encoding", "Content-Range", "Content-Language", "Content-Location",
+					"Content-Disposition", "Content-MD5", "Digest", "Content-Digest", "Repr-Digest",
+					"ETag", "Last-Modified", "Accept-Ranges",
+				} {
+					resp.Header.Del(name)
+				}
+				resp.Trailer = nil
+				resp.TransferEncoding = nil
 				body := syntheticEmptyResponseBody(responsePath(resp))
 				resp.Header.Set("Content-Type", "application/json")
 				resp.Header.Set("Data-Source", "ban-protection")

@@ -2,9 +2,47 @@ package service
 
 import (
 	"context"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+func TestExchangeInfoPublishesSuccessBeforeWeightBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := getHTTPClient()
+		oldTransport, oldDetector := client.Transport, globalBanDetector
+		defer func() { client.Transport, globalBanDetector = oldTransport, oldDetector }()
+		globalBanDetector = &BanDetector{}
+		const payload = `{"symbols":[{"symbol":"BTCUSDT"}]}`
+		calls := 0
+		client.Transport = klineTestTransport(func(req *http.Request) (*http.Response, error) {
+			calls++
+			header := make(http.Header)
+			header.Set("X-MBX-USED-WEIGHT-1M", "2300")
+			return &http.Response{
+				Request: req, StatusCode: http.StatusOK, Header: header,
+				Body: io.NopCloser(strings.NewReader(payload)),
+			}, nil
+		})
+
+		srv := NewExchangeInfoSrv(context.Background(), newSymbolInterval(FUTURES, "", ""))
+		defer srv.Stop()
+		for range 2 {
+			if err := srv.refreshExchangeInfo(); err != nil {
+				t.Fatal(err)
+			}
+			if got := srv.GetExchangeInfo(); string(got) != payload {
+				t.Fatalf("exchangeInfo = %q, want %q", got, payload)
+			}
+		}
+		if calls != 1 {
+			t.Fatalf("got %d upstream calls, want one followed by local backoff", calls)
+		}
+	})
+}
 
 func TestExchangeInfoGetReturnsNilWhenStoppedBeforeInit(t *testing.T) {
 	srv := NewExchangeInfoSrv(context.Background(), newSymbolInterval(SPOT, "", ""))

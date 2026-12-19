@@ -92,6 +92,8 @@ func (bd *BanDetector) isBannedLocked(class Class, now time.Time) bool {
 	return false
 }
 
+// CheckResponse records upstream limits and reports whether the current result
+// is a ban or rate-limit failure. A high weight alone only blocks future calls.
 func (bd *BanDetector) CheckResponse(class Class, resp *http.Response, err error) bool {
 	now := time.Now()
 
@@ -148,13 +150,12 @@ func (bd *BanDetector) CheckResponse(class Class, resp *http.Response, err error
 			return true
 		}
 
-		// Check if approaching weight limits
+		// Keep the completed response and apply the pause on the next IsBanned check.
 		if bd.isApproachingWeightLimit(class) {
 			waitTime := bd.getWeightResetDuration(class, now)
 			if waitTime > 0 {
 				bd.setBanned(class, now.Add(waitTime))
 				logcache.LogOncePerDuration("warn", fmt.Sprintf("%s API weight limit approaching, suspending requests until %v", class, bd.getRecoveryTime(class)))
-				return true
 			}
 		}
 	}

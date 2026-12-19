@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -19,27 +20,29 @@ func (rc *trackingReadCloser) Close() error {
 }
 
 func TestCheckResponseUsesFirstWeightHeader(t *testing.T) {
-	bd := &BanDetector{}
-	resp := &http.Response{
-		StatusCode: http.StatusOK,
-		Header:     make(http.Header),
-	}
-	resp.Header.Set("X-MBX-USED-WEIGHT-1M", "1100")
+	synctest.Test(t, func(t *testing.T) {
+		bd := &BanDetector{spotErrorCount: 4, spotBackoffCount: 1}
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+		}
+		resp.Header.Set("X-MBX-USED-WEIGHT-1M", "1100")
 
-	if !bd.CheckResponse(SPOT, resp, nil) {
-		t.Fatal("expected high first-response weight header to trigger throttling")
-	}
+		if bd.CheckResponse(SPOT, resp, nil) {
+			t.Fatal("local weight limit suppressed a successful response")
+		}
+		if bd.spotErrorCount != 0 || bd.spotBackoffCount != 0 {
+			t.Fatal("successful response did not reset connection error counters")
+		}
 
-	used, limit, resetTime := bd.GetWeightInfo(SPOT)
-	if used != 1100 {
-		t.Fatalf("weight used = %d, want 1100", used)
-	}
-	if limit != defaultSpotWeightLimit {
-		t.Fatalf("weight limit = %d, want %d", limit, defaultSpotWeightLimit)
-	}
-	if resetTime.IsZero() {
-		t.Fatal("expected reset time to be set")
-	}
+		used, limit, resetTime := bd.GetWeightInfo(SPOT)
+		if used != 1100 || limit != defaultSpotWeightLimit {
+			t.Fatalf("weight = %d/%d, want 1100/%d", used, limit, defaultSpotWeightLimit)
+		}
+		if banned, until := bd.GetBanStatus(SPOT); !banned || !until.Equal(resetTime) {
+			t.Fatalf("expected throttling until %v, got banned=%v until=%v", resetTime, banned, until)
+		}
+	})
 }
 
 func TestCheckResponseExplicitBanTakesPrecedenceOverWeightLimit(t *testing.T) {

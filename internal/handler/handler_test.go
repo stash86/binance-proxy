@@ -2,10 +2,15 @@ package handler
 
 import (
 	"binance-proxy/internal/service"
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 func TestGetProxyHTTPClientReusesTransport(t *testing.T) {
@@ -33,6 +38,87 @@ func TestGetProxyHTTPClientReusesTransport(t *testing.T) {
 	}
 	if first.Transport != second.Transport {
 		t.Fatal("client transport was not reused")
+	}
+}
+
+func useProxyTestTransport(t *testing.T, transport roundTripperFunc) {
+	t.Helper()
+	client := getProxyHTTPClient()
+	original := client.Transport
+	client.Transport = transport
+	t.Cleanup(func() {
+		client.Transport = original
+		// These serial tests exercise the process-wide detector through the handler.
+		*service.GetBanDetector() = service.BanDetector{}
+	})
+}
+
+func TestReverseProxyPreservesSuccessBeforeWeightBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const body = `{"orderId":123}`
+		calls := 0
+		useProxyTestTransport(t, func(req *http.Request) (*http.Response, error) {
+			calls++
+			header := make(http.Header)
+			header.Set("X-MBX-USED-WEIGHT-1M", "1100")
+			header.Set("ETag", `"order-123"`)
+			return &http.Response{
+				Request: req, StatusCode: http.StatusOK, Header: header,
+				Body: io.NopCloser(strings.NewReader(body)),
+			}, nil
+		})
+		h := &Handler{ctx: context.Background(), class: service.SPOT}
+		first := httptest.NewRecorder()
+		h.Router(first, httptest.NewRequest(http.MethodPost, "/api/v3/order", nil))
+		if first.Code != http.StatusOK || first.Body.String() != body ||
+			first.Header().Get("X-MBX-USED-WEIGHT-1M") != "1100" ||
+			first.Header().Get("ETag") != `"order-123"` || first.Header().Get("X-Proxy-Empty") != "" {
+			t.Fatalf("successful order response changed: %d %v %s", first.Code, first.Header(), first.Body)
+		}
+
+		next := httptest.NewRecorder()
+		h.Router(next, httptest.NewRequest(http.MethodGet, "/api/v3/time", nil))
+		if calls != 1 || next.Code != http.StatusTooManyRequests || next.Header().Get("Retry-After") == "" {
+			t.Fatalf("expected local backoff, got %d upstream calls, %d %v", calls, next.Code, next.Header())
+		}
+
+		time.Sleep(time.Minute)
+		after := httptest.NewRecorder()
+		h.Router(after, httptest.NewRequest(http.MethodGet, "/api/v3/time", nil))
+		if calls != 2 || after.Code != http.StatusOK {
+			t.Fatalf("expected forwarding to resume after reset, got %d calls, HTTP %d", calls, after.Code)
+		}
+	})
+}
+
+func TestReverseProxyDiscardsUpstreamBodyMetadataOnBan(t *testing.T) {
+	staleHeaders := []string{"Content-Encoding", "Content-Range", "Content-MD5", "ETag", "Last-Modified", "Digest", "Content-Digest", "Repr-Digest"}
+	useProxyTestTransport(t, func(req *http.Request) (*http.Response, error) {
+		header := make(http.Header)
+		for _, name := range staleHeaders {
+			header.Set(name, "stale")
+		}
+		header.Set("Content-Encoding", "gzip")
+		header.Set("Retry-After", "120")
+		header.Set("X-MBX-USED-WEIGHT-1M", "2300")
+		return &http.Response{
+			Request: req, StatusCode: http.StatusTooManyRequests, Header: header,
+			Body:    io.NopCloser(strings.NewReader("upstream body")),
+			Trailer: http.Header{"Digest": {"stale"}},
+		}, nil
+	})
+	h := &Handler{ctx: context.Background(), class: service.FUTURES}
+	w := httptest.NewRecorder()
+	h.reverseProxy(w, httptest.NewRequest(http.MethodGet, "/fapi/v1/klines", nil))
+	if w.Code != http.StatusTooManyRequests || w.Body.String() != "[]" ||
+		w.Header().Get("Content-Type") != "application/json" || w.Header().Get("Content-Length") != "2" ||
+		w.Header().Get("X-MBX-USED-WEIGHT-1M") != "2300" || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("unexpected backoff response: %d %v %s", w.Code, w.Header(), w.Body)
+	}
+	for _, name := range append(staleHeaders, "Trailer") {
+		if got := w.Header().Get(name); got != "" {
+			t.Errorf("replacement body retained %s: %q", name, got)
+		}
 	}
 }
 
