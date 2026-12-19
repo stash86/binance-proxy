@@ -41,11 +41,27 @@ type Kline struct {
 	IsFinal                  bool `json:"-"`
 }
 
+// NextCloseTime returns the inclusive close of the immediately following candle.
+func (k *Kline) NextCloseTime(interval string) int64 {
+	if interval == "1M" {
+		open := time.UnixMilli(k.CloseTime + 1).UTC()
+		return time.Date(open.Year(), open.Month()+1, 1, 0, 0, 0, 0, time.UTC).UnixMilli() - 1
+	}
+	duration, _ := intervalDuration(interval)
+	return k.CloseTime + duration.Milliseconds()
+}
+
+// The boundary grace ends as soon as a full candle has been missed.
+func (k *Kline) isRecent(interval string, nowMS int64) bool {
+	return k != nil && k.CloseTime >= k.OpenTime &&
+		k.CloseTime >= nowMS-klineBoundaryGrace.Milliseconds() &&
+		(nowMS <= k.CloseTime || nowMS <= k.NextCloseTime(interval))
+}
+
 // IsCurrent checks candle coverage, independently of feed freshness. The HTTP
 // handler rechecks it because a candle can close after the cache was copied.
-func (k *Kline) IsCurrent(nowMS int64) bool {
-	return k != nil && k.CloseTime >= nowMS-klineBoundaryGrace.Milliseconds() &&
-		(nowMS <= k.CloseTime || k.IsFinal)
+func (k *Kline) IsCurrent(interval string, nowMS int64) bool {
+	return k.isRecent(interval, nowMS) && (nowMS <= k.CloseTime || k.IsFinal)
 }
 
 // Binance close times are inclusive, including for variable-length months.
@@ -331,7 +347,7 @@ func (s *KlinesSrv) wsHandler(ctx context.Context, event interface{}) {
 		eventTime < receivedAt.Add(-klineFreshnessTimeout).UnixMilli() ||
 		eventTime > receivedAt.Add(klineBoundaryGrace).UnixMilli() ||
 		k.OpenTime > receivedAt.Add(klineBoundaryGrace).UnixMilli() ||
-		k.CloseTime < k.OpenTime || k.CloseTime < receivedAt.Add(-klineBoundaryGrace).UnixMilli() {
+		!k.isRecent(s.si.Interval, receivedAt.UnixMilli()) {
 		return
 	}
 
@@ -354,7 +370,7 @@ func (s *KlinesSrv) wsHandler(ctx context.Context, event interface{}) {
 	if s.klinesList.Len() > 0 {
 		last := s.klinesList.Back().Value.(*Kline)
 		// An unfinished candle received after close cannot confirm history.
-		if k.OpenTime < last.OpenTime || (s.lastUpdate.IsZero() && !k.IsCurrent(receivedAt.UnixMilli())) {
+		if k.OpenTime < last.OpenTime || (s.lastUpdate.IsZero() && !k.IsCurrent(s.si.Interval, receivedAt.UnixMilli())) {
 			s.rw.Unlock()
 			return
 		}
@@ -414,7 +430,7 @@ func (s *KlinesSrv) freshLocked(now time.Time) bool {
 		return false
 	}
 	last := s.klinesArr[len(s.klinesArr)-1]
-	return last.IsCurrent(now.UnixMilli())
+	return last.IsCurrent(s.si.Interval, now.UnixMilli())
 }
 
 func (s *KlinesSrv) waitForInit() bool {

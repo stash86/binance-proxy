@@ -16,14 +16,19 @@ A cached series becomes unavailable when:
 - No accepted WebSocket update has arrived for more than 15 seconds, or the
   Binance event timestamp is more than 15 seconds old.
 - The last candle has ended without a confirmed final update.
-- The last candle ended more than 5 seconds ago, even if it was finalized.
+- The last candle ended more than 5 seconds ago, or the next candle has
+  already ended, whichever comes first.
 - The connection reports an error, is being replaced, or the service stops.
 
-The 5-second boundary grace allows a finalized previous candle to be served
-while the next candle's first update is in flight. An unfinished previous candle
-does not receive this grace. The existing fake-candle option applies only to
-eligible cache responses; it cannot make an unhealthy cache eligible. Use
-`--disable-fake-candles` when only exchange-provided candles are desired.
+While waiting for the first update of the next interval, the proxy can serve
+a finalized previous candle for up to 5 seconds. For `1s`, a candle covering
+0–999 ms remains eligible through 1,999 ms. At 2,000 ms the cache becomes stale
+and requests use REST, even with synthetic candles disabled.
+
+During this grace period the proxy can append one zero-volume candle for the
+current interval at the previous closing price. A monthly (`1M`) candle ends
+one millisecond before the next UTC month begins. Use `--disable-fake-candles`
+to return only exchange-provided candles.
 
 The watchdog checks once a second. A new connection has 30 seconds from the
 handshake to deliver fresh data. If a gap or missed final update invalidates a

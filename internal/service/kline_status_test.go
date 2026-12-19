@@ -101,6 +101,36 @@ func TestKlineStatusRespectsClosedCandleFinality(t *testing.T) {
 	}
 }
 
+func TestKlineStatusExpiresAfterOneMissedSecond(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		svc := newTestService(t)
+		si := *newSymbolInterval(svc.class, "BTCUSDT", "1s")
+		srv := NewKlinesSrv(svc.ctx, &si)
+		svc.klinesSrv.Store(si, srv)
+		seedKlineHistory(srv)
+		event := newFuturesKlineEvent(time.Now().Add(-time.Second).UnixMilli(), "100.00")
+		event.Kline.EndTime = time.Now().UnixMilli() - 1
+		event.Kline.IsFinal = true
+		srv.wsHandler(srv.ctx, event)
+
+		time.Sleep(time.Second - time.Millisecond)
+		if got := svc.KlineStatus(); !got.Ready || len(srv.GetKlines()) != 1 {
+			t.Fatalf("last millisecond of the next candle: %+v", got)
+		}
+		time.Sleep(time.Millisecond)
+		if got := svc.KlineStatus(); got.Ready || got.Stale != 1 || got.Series[0].Reason != "candle_not_current" || srv.GetKlines() != nil {
+			t.Fatalf("missing a full second should require REST: %+v", got)
+		}
+		// A recent event timestamp cannot make the expired candle current again.
+		accepted := srv.lastUpdate
+		event.Time = time.Now().UnixMilli()
+		srv.wsHandler(srv.ctx, event)
+		if !srv.lastUpdate.Equal(accepted) {
+			t.Fatal("expired candle renewed the watchdog")
+		}
+	})
+}
+
 func TestKlineStatusSeparatesExchangeEventAgeFromReceiptAge(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		svc := newTestService(t)

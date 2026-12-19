@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestParseKlineRequest(t *testing.T) {
@@ -115,7 +116,7 @@ func TestBuildKlineResponseCapsToMostRecentRealKlines(t *testing.T) {
 		testKline(3000, 3999, "30"),
 	}
 
-	got := buildKlineResponse(data, 2, 3500, false)
+	got := buildKlineResponse(data, "1s", 2, 3500, false)
 
 	if got.Stale {
 		t.Fatal("Stale = true, want false")
@@ -124,8 +125,8 @@ func TestBuildKlineResponseCapsToMostRecentRealKlines(t *testing.T) {
 		t.Fatal("Fake = true, want false")
 	}
 	want := []klineResponseItem{
-		klineResponseItem{int64(2000), "20", "20", "20", "20", "1.0", int64(2999), "2.0", int64(10), "0.5", "1.0", "0"},
-		klineResponseItem{int64(3000), "30", "30", "30", "30", "1.0", int64(3999), "2.0", int64(10), "0.5", "1.0", "0"},
+		{int64(2000), "20", "20", "20", "20", "1.0", int64(2999), "2.0", int64(10), "0.5", "1.0", "0"},
+		{int64(3000), "30", "30", "30", "30", "1.0", int64(3999), "2.0", int64(10), "0.5", "1.0", "0"},
 	}
 	if !reflect.DeepEqual(got.Items, want) {
 		t.Fatalf("items = %#v, want %#v", got.Items, want)
@@ -139,7 +140,7 @@ func TestBuildKlineResponseAppendsFakeBeforeApplyingLimit(t *testing.T) {
 		testKline(3000, 3999, "30"),
 	}
 
-	got := buildKlineResponse(data, 3, 5000, true)
+	got := buildKlineResponse(data, "1s", 3, 4999, true)
 
 	if !got.Stale {
 		t.Fatal("Stale = false, want true")
@@ -152,9 +153,9 @@ func TestBuildKlineResponseAppendsFakeBeforeApplyingLimit(t *testing.T) {
 	}
 
 	want := []klineResponseItem{
-		klineResponseItem{int64(2000), "20", "20", "20", "20", "1.0", int64(2999), "2.0", int64(10), "0.5", "1.0", "0"},
-		klineResponseItem{int64(3000), "30", "30", "30", "30", "1.0", int64(3999), "2.0", int64(10), "0.5", "1.0", "0"},
-		klineResponseItem{int64(4000), "30", "30", "30", "30", "0.0", int64(4999), "0.0", int64(0), "0.0", "0.0", "0"},
+		{int64(2000), "20", "20", "20", "20", "1.0", int64(2999), "2.0", int64(10), "0.5", "1.0", "0"},
+		{int64(3000), "30", "30", "30", "30", "1.0", int64(3999), "2.0", int64(10), "0.5", "1.0", "0"},
+		{int64(4000), "30", "30", "30", "30", "0.0", int64(4999), "0.0", int64(0), "0.0", "0.0", "0"},
 	}
 	if !reflect.DeepEqual(got.Items, want) {
 		t.Fatalf("items = %#v, want %#v", got.Items, want)
@@ -166,7 +167,7 @@ func TestBuildKlineResponseDoesNotFakeWhenDisabled(t *testing.T) {
 		testKline(1000, 1999, "10"),
 	}
 
-	got := buildKlineResponse(data, 1, 5000, false)
+	got := buildKlineResponse(data, "1s", 1, 2000, false)
 
 	if !got.Stale {
 		t.Fatal("Stale = false, want true")
@@ -175,7 +176,7 @@ func TestBuildKlineResponseDoesNotFakeWhenDisabled(t *testing.T) {
 		t.Fatal("Fake = true, want false")
 	}
 	want := []klineResponseItem{
-		klineResponseItem{int64(1000), "10", "10", "10", "10", "1.0", int64(1999), "2.0", int64(10), "0.5", "1.0", "0"},
+		{int64(1000), "10", "10", "10", "10", "1.0", int64(1999), "2.0", int64(10), "0.5", "1.0", "0"},
 	}
 	if !reflect.DeepEqual(got.Items, want) {
 		t.Fatalf("items = %#v, want %#v", got.Items, want)
@@ -185,14 +186,20 @@ func TestBuildKlineResponseDoesNotFakeWhenDisabled(t *testing.T) {
 func TestBuildKlineResponseRechecksSnapshotAtBoundary(t *testing.T) {
 	tests := []struct {
 		name         string
+		interval     string
+		closeMS      int64
 		nowMS        int64
 		final        bool
 		needsRefresh bool
 	}{
-		{name: "unfinished snapshot at close", nowMS: 59999},
-		{name: "unfinished snapshot after close", nowMS: 60000, needsRefresh: true},
-		{name: "final snapshot within grace", nowMS: 64999, final: true},
-		{name: "final snapshot beyond grace", nowMS: 65000, final: true, needsRefresh: true},
+		{name: "unfinished snapshot at close", interval: "1m", closeMS: 59999, nowMS: 59999},
+		{name: "unfinished snapshot after close", interval: "1m", closeMS: 59999, nowMS: 60000, needsRefresh: true},
+		{name: "final snapshot within grace", interval: "1m", closeMS: 59999, nowMS: 64999, final: true},
+		{name: "final snapshot beyond grace", interval: "1m", closeMS: 59999, nowMS: 65000, final: true, needsRefresh: true},
+		{name: "next second opens", interval: "1s", closeMS: 999, nowMS: 1000, final: true},
+		{name: "next second closes", interval: "1s", closeMS: 999, nowMS: 1999, final: true},
+		{name: "one missed second", interval: "1s", closeMS: 999, nowMS: 2000, final: true, needsRefresh: true},
+		{name: "multiple missed seconds", interval: "1s", closeMS: 999, nowMS: 5400, final: true, needsRefresh: true},
 	}
 	for _, tt := range tests {
 		for _, includeFake := range []bool{false, true} {
@@ -201,9 +208,9 @@ func TestBuildKlineResponseRechecksSnapshotAtBoundary(t *testing.T) {
 				name += " with fake enabled"
 			}
 			t.Run(name, func(t *testing.T) {
-				last := testKline(0, 59999, "10")
+				last := testKline(0, tt.closeMS, "10")
 				last.IsFinal = tt.final
-				got := buildKlineResponse([]*service.Kline{last}, 10, tt.nowMS, includeFake)
+				got := buildKlineResponse([]*service.Kline{last}, tt.interval, 10, tt.nowMS, includeFake)
 				if got.NeedsRefresh != tt.needsRefresh {
 					t.Fatalf("NeedsRefresh = %v, want %v", got.NeedsRefresh, tt.needsRefresh)
 				}
@@ -229,6 +236,39 @@ func TestBuildKlineResponseRechecksSnapshotAtBoundary(t *testing.T) {
 	}
 }
 
+func TestBuildKlineResponseUsesUTCMonthBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		year  int
+		month time.Month
+		days  int
+	}{
+		{2026, time.February, 28},
+		{2024, time.February, 29},
+		{2026, time.March, 31},
+		{2026, time.April, 30},
+		{2026, time.December, 31},
+	} {
+		open := time.Date(tc.year, tc.month, 1, 0, 0, 0, 0, time.UTC)
+		t.Run(open.Format("2006-01"), func(t *testing.T) {
+			last := testKline(open.AddDate(0, -1, 0).UnixMilli(), open.UnixMilli()-1, "100")
+			for _, includeFake := range []bool{true, false} {
+				got := buildKlineResponse([]*service.Kline{last}, "1M", 1, open.UnixMilli(), includeFake)
+				if got.NeedsRefresh || got.Fake != includeFake || len(got.Items) != 1 {
+					t.Fatalf("includeFake=%v: unexpected response %+v", includeFake, got)
+				}
+				wantOpen, wantClose := last.OpenTime, last.CloseTime
+				if includeFake {
+					wantOpen = open.UnixMilli()
+					wantClose = open.AddDate(0, 0, tc.days).UnixMilli() - 1
+				}
+				if row := got.Items[0]; row[0] != wantOpen || row[6] != wantClose {
+					t.Fatalf("includeFake=%v: got %v–%v, want %d–%d", includeFake, row[0], row[6], wantOpen, wantClose)
+				}
+			}
+		})
+	}
+}
+
 func TestBuildKlineResponseSkipsNilKlines(t *testing.T) {
 	data := []*service.Kline{
 		nil,
@@ -236,10 +276,10 @@ func TestBuildKlineResponseSkipsNilKlines(t *testing.T) {
 		nil,
 	}
 
-	got := buildKlineResponse(data, 10, 1500, true)
+	got := buildKlineResponse(data, "1s", 10, 1500, true)
 
 	want := []klineResponseItem{
-		klineResponseItem{int64(1000), "10", "10", "10", "10", "1.0", int64(1999), "2.0", int64(10), "0.5", "1.0", "0"},
+		{int64(1000), "10", "10", "10", "10", "1.0", int64(1999), "2.0", int64(10), "0.5", "1.0", "0"},
 	}
 	if !reflect.DeepEqual(got.Items, want) {
 		t.Fatalf("items = %#v, want %#v", got.Items, want)
@@ -259,7 +299,7 @@ func TestBuildKlineResponseEmptyResult(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := buildKlineResponse(tt.data, tt.limit, 5000, true)
+			got := buildKlineResponse(tt.data, "1s", tt.limit, 5000, true)
 			if len(got.Items) != 0 {
 				t.Fatalf("items len = %d, want 0", len(got.Items))
 			}
@@ -270,14 +310,10 @@ func TestBuildKlineResponseEmptyResult(t *testing.T) {
 	}
 }
 
-func TestFakeKlineHandlesNegativeDuration(t *testing.T) {
-	got := fakeKline(testKline(2000, 1000, "10"))
-
-	if got.OpenTime != 1001 {
-		t.Fatalf("OpenTime = %d, want 1001", got.OpenTime)
-	}
-	if got.CloseTime != 1001 {
-		t.Fatalf("CloseTime = %d, want 1001", got.CloseTime)
+func TestBuildKlineResponseRejectsNegativeDuration(t *testing.T) {
+	got := buildKlineResponse([]*service.Kline{testKline(2000, 1000, "10")}, "1s", 1, 1001, true)
+	if !got.NeedsRefresh || got.Fake || len(got.Items) != 0 {
+		t.Fatalf("invalid candle should require REST: %+v", got)
 	}
 }
 

@@ -49,8 +49,7 @@ func (s *Handler) klines(w http.ResponseWriter, r *http.Request, query url.Value
 		return
 	}
 
-	currentTime := time.Now().UnixNano() / 1e6
-	response := buildKlineResponse(data, limit, currentTime, s.enableFakeKline)
+	response := buildKlineResponse(data, interval, limit, time.Now().UnixMilli(), s.enableFakeKline)
 	if response.NeedsRefresh {
 		log.Tracef("%s %s@%s kline snapshot crossed freshness boundary; proxying via REST", s.class, symbol, interval)
 		s.reverseProxy(w, r)
@@ -103,7 +102,7 @@ func parseKlineRequest(query url.Values) (symbol, interval string, limit int, ok
 	return symbol, interval, limit, true
 }
 
-func buildKlineResponse(data []*service.Kline, limit int, nowMS int64, includeFake bool) klineResponse {
+func buildKlineResponse(data []*service.Kline, interval string, limit int, nowMS int64, includeFake bool) klineResponse {
 	if limit <= 0 {
 		return klineResponse{Items: []klineResponseItem{}}
 	}
@@ -122,13 +121,13 @@ func buildKlineResponse(data []*service.Kline, limit int, nowMS int64, includeFa
 	result := klineResponse{
 		Stale:        nowMS > lastKline.CloseTime,
 		FakeOpen:     lastKline.CloseTime + 1,
-		NeedsRefresh: !lastKline.IsCurrent(nowMS),
+		NeedsRefresh: !lastKline.IsCurrent(interval, nowMS),
 	}
 	if result.NeedsRefresh {
 		return result
 	}
 	if includeFake && result.Stale {
-		klines = append(klines, fakeKline(lastKline))
+		klines = append(klines, fakeKline(lastKline, interval))
 		result.Fake = true
 	}
 
@@ -157,21 +156,15 @@ func buildKlineResponse(data []*service.Kline, limit int, nowMS int64, includeFa
 	return result
 }
 
-func fakeKline(last *service.Kline) *service.Kline {
-	duration := last.CloseTime - last.OpenTime
-	if duration < 0 {
-		duration = 0
-	}
-
-	openTime := last.CloseTime + 1
+func fakeKline(last *service.Kline, interval string) *service.Kline {
 	return &service.Kline{
-		OpenTime:                 openTime,
+		OpenTime:                 last.CloseTime + 1,
 		Open:                     last.Close,
 		High:                     last.Close,
 		Low:                      last.Close,
 		Close:                    last.Close,
 		Volume:                   "0.0",
-		CloseTime:                openTime + duration,
+		CloseTime:                last.NextCloseTime(interval),
 		QuoteAssetVolume:         "0.0",
 		TradeNum:                 0,
 		TakerBuyBaseAssetVolume:  "0.0",

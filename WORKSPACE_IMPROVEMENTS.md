@@ -82,11 +82,11 @@ Reviewed `ac0c0df` on 2026-12-19. This report covers the Go services, HTTP handl
 
 ### BPX-09 · Generate synthetic candles only for the current interval
 
-**Reproduced.** A synthetic February 2026 candle following January closed on March 3. With a finalized one-second candle covering 0–999 ms, a read at 5,400 ms returned a synthetic 1,000–1,999 ms row and requested no refresh. The five-second grace exceeds the interval.
+**Fixed locally on 2026-12-19.** Synthetic candles use the requested interval. Monthly candles close one millisecond before the next UTC month. Cache reads, HTTP responses and `/status/klines` now end the five-second grace as soon as a full candle has been missed. See [candle recovery](docs/candle-recovery.md).
 
-Pass the interval into the response builder. Calculate monthly closes from the next UTC calendar boundary. If the next candle already ended, fall back to REST. Cover leap years and multiple missed seconds with fake candles enabled and disabled.
+**Regression coverage.** Synthetic February candles close on February 28 in 2026 and February 29 in 2024. A finalized 0–999 ms candle remains eligible through 1,999 ms and requires REST at 2,000 ms and 5,400 ms with synthetic candles enabled or disabled. Tests also verify that expired events cannot renew the watchdog.
 
-`internal/handler/kline.go:126-141` · `internal/handler/kline.go:165-180` · `internal/service/kline.go:46-48`
+`internal/handler/kline.go:120-132` · `internal/handler/kline.go:159-173` · `internal/service/kline.go:44-65` · `internal/handler/kline_test.go:186-270` · `internal/service/kline_status_test.go:104-132`
 
 ### BPX-10 · Validate exchange metadata before publishing it
 
