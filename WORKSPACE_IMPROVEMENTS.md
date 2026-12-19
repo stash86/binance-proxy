@@ -66,11 +66,11 @@ Reviewed `ac0c0df` on 2026-12-19. This report covers the Go services, HTTP handl
 
 ### BPX-07 · Bound history repair when REST keeps returning old candles
 
-**Reproduced.** With one current event per second and REST history ending two minutes behind, one Futures series made 40 history calls in 40 simulated seconds. No update was accepted. Each repair reset the recovery clock, so the documented 30-second watchdog never intervened.
+**Fixed locally on 2026-12-19.** Repeated history downloads now share one 30-second recovery window. Old or empty REST results and transient failures use the same jittered retry schedule per series. Only a newer WebSocket event that confirms usable history ends recovery and resets the delay. See [candle recovery](docs/candle-recovery.md).
 
-Start a single recovery deadline on loss of freshness. Reset it only after an accepted update. Apply the existing jittered retry delay to unusable snapshots as well as transport errors. Test a persistently old REST tail and eventual recovery.
+**Regression coverage.** With one event per second and REST history two candles behind, the original Futures reproduction dropped from 40 history calls to 5 in 40 simulated seconds. Spot and Futures tests verify that the watchdog stops the connection at 30 seconds after 4–5 calls. Tests also cover eventual recovery, buffered events and late updates to unfinished candles.
 
-`internal/service/kline.go:146-154` · `internal/service/kline.go:301-307` · `internal/service/kline.go:385-394` · `docs/candle-recovery.md:21-31`
+`internal/service/kline.go:225-311` · `internal/service/kline.go:334-377` · `internal/service/kline.go:429-445` · `internal/tool/iterator.go:55-69` · `internal/service/kline_recovery_test.go:321-489`
 
 ### BPX-08 · Check continuity inside downloaded history
 

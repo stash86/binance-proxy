@@ -55,12 +55,17 @@ func (s *DelayIterator) DelayContext(ctx context.Context) bool {
 // DelayContextWithJitter waits for between half and all of the next delay.
 // Positive configured delays always result in a positive wait.
 func (s *DelayIterator) DelayContextWithJitter(ctx context.Context) bool {
+	return waitDelayContext(ctx, s.NextDelayWithJitter())
+}
+
+// NextDelayWithJitter advances the retry sequence without blocking the caller.
+func (s *DelayIterator) NextDelayWithJitter() time.Duration {
 	delay := s.nextDelay()
 	if delay > 0 {
 		minimum := delay/2 + delay%2
 		delay = minimum + time.Duration(rand.Int64N(int64(delay-minimum)+1))
 	}
-	return waitDelayContext(ctx, delay)
+	return delay
 }
 
 func waitDelayContext(ctx context.Context, delay time.Duration) bool {

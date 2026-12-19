@@ -1,6 +1,7 @@
 package service
 
 import (
+	"binance-proxy/internal/tool"
 	"container/list"
 	"context"
 	"net/http"
@@ -63,10 +64,14 @@ type KlinesSrv struct {
 	lastEvent  int64
 	historyAt  time.Time
 	recoveryAt time.Time
+
+	// Only the SDK's serialized callbacks advance the history retry sequence.
+	historyDelay   *tool.DelayIterator
+	retryHistoryAt time.Time
 }
 
 func NewKlinesSrv(ctx context.Context, si *symbolInterval) *KlinesSrv {
-	s := &KlinesSrv{si: si}
+	s := &KlinesSrv{si: si, historyDelay: newStreamRetryDelay()}
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	s.initCtx, s.initDone = context.WithCancel(context.Background())
 
@@ -215,11 +220,19 @@ func klineHTTPClient(base *http.Client, class Class, detector *BanDetector) *htt
 	return &client
 }
 
-// Bootstrap is scoped to one connection, including its REST retries. The first
-// event only triggers bootstrap; it must not overwrite a newer REST snapshot.
+// The connection owns the download. The series retains its retry schedule
+// until a newer WebSocket event confirms the snapshot.
 func (s *KlinesSrv) initKlineData(ctx context.Context) {
+	// Skip early triggers so the socket can keep reading during backoff.
+	s.rw.RLock()
+	retryAt := s.retryHistoryAt
+	s.rw.RUnlock()
+	if time.Now().Before(retryAt) {
+		return
+	}
+
 	banDetector := GetBanDetector()
-	for delay := newStreamRetryDelay(); ctx.Err() == nil; {
+	for ctx.Err() == nil {
 		if banDetector.IsBanned(s.si.Class) {
 			return
 		}
@@ -271,13 +284,10 @@ func (s *KlinesSrv) initKlineData(ctx context.Context) {
 				return
 			}
 			log.Errorf("%s %s@%s kline initialization via REST failed: %s.", s.si.Class, s.si.Symbol, s.si.Interval, err)
-			if !delay.DelayContextWithJitter(ctx) {
+			if !s.historyDelay.DelayContextWithJitter(ctx) {
 				return
 			}
 			continue
-		}
-		if klinesList.Len() == 0 {
-			return
 		}
 		for item := klinesList.Front(); item != nil; item = item.Next() {
 			k := item.Value.(*Kline)
@@ -285,9 +295,15 @@ func (s *KlinesSrv) initKlineData(ctx context.Context) {
 		}
 		s.rw.Lock()
 		if ctx.Err() == nil {
-			s.klinesList = klinesList
-			s.klinesArr = klinesFromList(klinesList)
-			s.historyAt = time.Now()
+			// Even a nonempty REST result is provisional. If the next event
+			// reveals a gap, count the wait from receipt of this snapshot.
+			now := time.Now()
+			s.retryHistoryAt = now.Add(s.historyDelay.NextDelayWithJitter())
+			if klinesList.Len() > 0 {
+				s.klinesList = klinesList
+				s.klinesArr = klinesFromList(klinesList)
+				s.historyAt = now
+			}
 		}
 		s.rw.Unlock()
 		return
@@ -323,14 +339,15 @@ func (s *KlinesSrv) wsHandler(ctx context.Context, event interface{}) {
 	}
 	if s.klinesList.Len() > 0 {
 		last := s.klinesList.Back().Value.(*Kline)
-		if k.OpenTime < last.OpenTime {
+		// An unfinished candle received after close cannot confirm history.
+		if k.OpenTime < last.OpenTime || (s.lastUpdate.IsZero() && !k.IsCurrent(receivedAt.UnixMilli())) {
 			s.rw.Unlock()
 			return
 		}
 		if k.OpenTime > last.OpenTime && (k.OpenTime != last.CloseTime+1 || !last.IsFinal) {
-			// Recover a missing candle or missed final update before exposing the
-			// next candle. The history download is canceled with this connection.
-			s.clearKlineListLocked()
+			// A gap or missed final update starts a new recovery only if the
+			// previous snapshot had already been confirmed.
+			s.clearKlineListLocked(!s.lastUpdate.IsZero())
 			s.rw.Unlock()
 			s.initKlineData(ctx)
 			return
@@ -351,6 +368,11 @@ func (s *KlinesSrv) wsHandler(ctx context.Context, event interface{}) {
 		s.klinesList.Remove(s.klinesList.Front())
 	}
 	s.klinesArr = klinesFromList(s.klinesList)
+	if s.lastUpdate.IsZero() {
+		s.recoveryAt = time.Time{}
+		s.retryHistoryAt = time.Time{}
+		s.historyDelay.Reset()
+	}
 	s.lastUpdate = receivedAt
 	s.lastEvent = eventTime
 	s.initDone()
@@ -408,11 +430,11 @@ func (s *KlinesSrv) clearKlineList() {
 	s.rw.Lock()
 	defer s.rw.Unlock()
 
-	s.clearKlineListLocked()
+	s.clearKlineListLocked(true)
 }
 
-func (s *KlinesSrv) clearKlineListLocked() {
-	if s.klinesList != nil || s.recoveryAt.IsZero() {
+func (s *KlinesSrv) clearKlineListLocked(beginRecovery bool) {
+	if beginRecovery && s.recoveryAt.IsZero() {
 		s.recoveryAt = time.Now()
 	}
 	s.klinesList = nil

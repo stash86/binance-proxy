@@ -18,17 +18,22 @@ does not receive this grace. The existing fake-candle option applies only to
 eligible cache responses; it cannot make an unhealthy cache eligible. Use
 `--disable-fake-candles` when only exchange-provided candles are desired.
 
-The connection watchdog checks once a second and replaces connections after
-30 seconds without accepted fresh data. New connections and history repair have
-the same 30-second allowance. Recovery cancels the old connection's REST work,
-clears the cache, stops the socket, and waits for its callback to finish before
-opening a replacement. A replacement reloads up to 1,000 candles through REST.
-Missing candles and missed final updates also trigger history repair.
+The watchdog checks once a second. A new connection has 30 seconds from the
+handshake to deliver fresh data. If a gap or missed final update invalidates a
+confirmed series, the proxy starts a 30-second repair window and requests
+history immediately. Repeated downloads cannot extend either deadline.
+After 30 seconds without an accepted update, the proxy cancels the connection's
+REST work, clears the cache, stops the socket, and waits for its callback to
+finish before opening a replacement. Each connection loads up to 1,000 candles.
 
-Retry delays grow through 2, 4, 8, 16, 32, and 60 seconds, with each wait randomly
-chosen between half and all of that delay. The sequence resets only after a
-minute of continuously healthy delivery, rather than after a successful
-handshake. History downloads use the same delays for transient failures.
+Connection and history retries use separate delays. Both grow through 2, 4, 8,
+16, 32, and 60 seconds, with each wait randomly chosen between half and all of
+that delay. Connection retries reset after a minute of continuously healthy
+delivery. Each series uses one history retry sequence for transient failures,
+empty responses and snapshots that leave a gap before the incoming candle.
+After empty or unusable history, the next valid event after the delay triggers
+another download. A newer event that confirms the history can restore the cache
+immediately. Only that confirmation resets the history retry delay.
 
 History downloads share the market's REST rate-limit detector. HTTP 418 and
 429 responses pause further downloads until the `Retry-After` deadline. For a
