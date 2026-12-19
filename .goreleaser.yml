@@ -29,13 +29,10 @@ archives:
       {{- else if eq .Arch "386" }}i386
       {{- else }}{{ .Arch }}{{ end }}
       {{- if .Arm }}v{{ .Arm }}{{ end }}
-    overrides:
-      - goos: linux
-        format: tar.gz
-      - goos: darwin
-        format: tar.gz
+    formats: [tar.gz]
+    format_overrides:
       - goos: windows
-        format: zip
+        formats: [zip]
 
 checksum:
   name_template: "checksums.txt"
