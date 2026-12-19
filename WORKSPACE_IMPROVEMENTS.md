@@ -24,11 +24,11 @@ Reviewed `ac0c0df` on 2026-12-19. This report covers the Go services, HTTP handl
 
 ### BPX-02 · Match cache reads to the market and complete request
 
-**Reproduced on a warm Spot listener.** Futures paths for klines and exchange info returned Spot data with HTTP 200. A request for BTCUSDT exchange info also returned ETHUSDT. A daily candle with `timeZone=8` used UTC, a microsecond request received milliseconds, and a POST hit the GET cache.
+**Fixed locally on 2026-12-19.** Spot and Futures paths on the wrong listener now return HTTP 400 before cache lookup or forwarding. On the correct listener, requests outside the cache's supported method, query and response format use REST. This covers filtered exchange info, time zones, duplicate or malformed parameters, alternate timestamp units and binary responses.
 
-Check the listener, method, query keys, repeated values and response-format headers before looking up a cache. Reject mismatched market paths explicitly. Forward unsupported options unchanged on the correct listener. Use the existing strict ticker parser as a model. Test cold and warm behavior against the [Binance Spot REST contract](https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md).
+**Regression coverage.** Tests exercise all four cache types with cold and warm data. They verify that unsupported requests skip cache reads and reach the correct host with their method, raw query, format headers and body intact. Supported requests still hit warm caches. See the [routing rules](README.md) and [Binance Spot REST contract](https://github.com/binance/binance-spot-api-docs/blob/master/rest-api.md).
 
-`internal/handler/handler.go:74-97` · `internal/handler/exchangeinfo.go:9-18` · `internal/handler/kline.go:86-103` · `internal/handler/depth.go:25-37` · `internal/handler/ticker.go:34-41`
+`internal/handler/handler.go:102-166` · `internal/handler/exchangeinfo.go:10-20` · `internal/handler/kline.go:86-104` · `internal/handler/depth.go:25-37` · `internal/handler/ticker.go:34-37` · `internal/handler/cache_test.go`
 
 ### BPX-03 · Expire stale depth, ticker and book data independently
 

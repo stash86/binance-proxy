@@ -11,6 +11,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,12 +57,21 @@ func NewHandler(ctx context.Context, class service.Class, enableFakeKline bool, 
 	return handler.Router
 }
 
+type marketService interface {
+	Klines(symbol, interval string) []*service.Kline
+	Depth(symbol string) *service.Depth
+	Ticker(symbol string) *service.Ticker24hr
+	ExchangeInfo() []byte
+	KlineStatus() service.KlineStatus
+	Stop()
+}
+
 type Handler struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
 	class              service.Class
-	srv                *service.Service
+	srv                marketService
 	enableFakeKline    bool
 	alwaysShowForwards bool
 }
@@ -81,23 +92,77 @@ func (s *Handler) Router(w http.ResponseWriter, r *http.Request) {
 	case "/restart":
 		s.restart(w, r)
 
-	case "/api/v3/klines", "/fapi/v1/klines":
-		s.klines(w, r)
-
-	case "/api/v3/depth", "/fapi/v1/depth":
-		s.depth(w, r)
-
-	case "/api/v3/ticker/24hr":
-		s.ticker(w, r)
-
-	case "/api/v3/exchangeInfo", "/fapi/v1/exchangeInfo":
-		s.exchangeInfo(w, r)
-
 	default:
-		s.reverseProxy(w, r)
+		s.marketRequest(w, r)
 	}
 	duration := time.Since(start)
 	log.Debugf("%s request %s %s from %s served in %s", s.class, r.Method, r.RequestURI, r.RemoteAddr, duration)
+}
+
+func (s *Handler) marketRequest(w http.ResponseWriter, r *http.Request) {
+	path := r.URL.Path
+	if (s.class == service.SPOT && strings.HasPrefix(path, "/fapi/")) ||
+		(s.class == service.FUTURES && strings.HasPrefix(path, "/api/")) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"market_mismatch","message":"API path does not match this market listener"}`))
+		return
+	}
+
+	var serve func(http.ResponseWriter, *http.Request, url.Values)
+	switch path {
+	case "/api/v3/klines", "/fapi/v1/klines":
+		serve = s.klines
+	case "/api/v3/depth", "/fapi/v1/depth":
+		serve = s.depth
+	case "/api/v3/ticker/24hr":
+		serve = s.ticker
+	case "/api/v3/exchangeInfo", "/fapi/v1/exchangeInfo":
+		serve = s.exchangeInfo
+	}
+	if serve == nil || !supportsCachedResponse(r) {
+		s.reverseProxy(w, r)
+		return
+	}
+
+	// URL.Query silently drops malformed fields, which could turn a filtered
+	// request into an unfiltered cache hit. Keep the original URL for REST.
+	query, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		s.reverseProxy(w, r)
+		return
+	}
+	serve(w, r, query)
+}
+
+func supportsCachedResponse(r *http.Request) bool {
+	if r.Method != http.MethodGet || r.ContentLength != 0 || len(r.TransferEncoding) != 0 {
+		return false
+	}
+	// Cached responses are default JSON with millisecond timestamps.
+	if len(r.Header.Values("X-MBX-TIME-UNIT")) != 0 || len(r.Header.Values("X-MBX-SBE")) != 0 {
+		return false
+	}
+	for _, accept := range r.Header.Values("Accept") {
+		for mediaType := range strings.SplitSeq(accept, ",") {
+			switch strings.ToLower(strings.TrimSpace(mediaType)) {
+			case "*/*", "application/*", "application/json":
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func hasOnlySingleParams(query url.Values, allowed ...string) bool {
+	for key, values := range query {
+		if len(values) != 1 || !slices.Contains(allowed, key) {
+			return false
+		}
+	}
+	return true
 }
 
 // HTTP client with connection pooling for reverse proxy

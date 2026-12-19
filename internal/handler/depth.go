@@ -22,10 +22,11 @@ type depthResponse struct {
 	Asks         [][2]string `json:"asks"`
 }
 
-func (s *Handler) depth(w http.ResponseWriter, r *http.Request) {
-	symbol := r.URL.Query().Get("symbol")
-	limit, ok := parseDepthLimit(r.URL.Query())
-	if !ok || symbol == "" {
+func (s *Handler) depth(w http.ResponseWriter, r *http.Request, query url.Values) {
+	symbol := query.Get("symbol")
+	limit, ok := parseDepthLimit(query)
+	// Futures supports only these three book sizes within the 20-level cache.
+	if !ok || symbol == "" || (s.class == service.FUTURES && limit != 5 && limit != 10 && limit != 20) {
 		s.reverseProxy(w, r)
 		return
 	}
@@ -55,6 +56,9 @@ func (s *Handler) depth(w http.ResponseWriter, r *http.Request) {
 }
 
 func parseDepthLimit(query url.Values) (int, bool) {
+	if !hasOnlySingleParams(query, "symbol", "limit") {
+		return 0, false
+	}
 	limit := query.Get("limit")
 	if limit == "" {
 		return defaultDepthLimit, true

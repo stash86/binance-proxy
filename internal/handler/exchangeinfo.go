@@ -2,11 +2,17 @@ package handler
 
 import (
 	"net/http"
+	"net/url"
 
 	log "github.com/sirupsen/logrus"
 )
 
-func (s *Handler) exchangeInfo(w http.ResponseWriter, r *http.Request) {
+func (s *Handler) exchangeInfo(w http.ResponseWriter, r *http.Request, query url.Values) {
+	if len(query) != 0 {
+		s.reverseProxy(w, r)
+		return
+	}
+
 	data := s.srv.ExchangeInfo()
 	if data == nil {
 		log.Tracef("%s exchangeInfo cache unavailable, proxying via REST", s.class)

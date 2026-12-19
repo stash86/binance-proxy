@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"binance-proxy/internal/service"
 	"encoding/json"
 	"net/http"
 )
@@ -18,7 +19,10 @@ func (s *Handler) klineStatus(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"error": "service shutting down"})
 		return
 	}
-	status := s.srv.KlineStatus()
+	status := service.KlineStatus{Series: []service.KlineSeriesStatus{}}
+	if s.srv != nil {
+		status = s.srv.KlineStatus()
+	}
 	status.Class = s.class
 	json.NewEncoder(w).Encode(status)
 }

@@ -9,8 +9,8 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-func (s *Handler) ticker(w http.ResponseWriter, r *http.Request) {
-	symbol, ok := parseTickerRequest(r.URL.Query())
+func (s *Handler) ticker(w http.ResponseWriter, r *http.Request, query url.Values) {
+	symbol, ok := parseTickerRequest(query)
 	if !ok {
 		log.Tracef("%s ticker24hr unsupported cache request proxying via REST", s.class)
 		s.reverseProxy(w, r)
@@ -32,12 +32,8 @@ func (s *Handler) ticker(w http.ResponseWriter, r *http.Request) {
 }
 
 func parseTickerRequest(query url.Values) (string, bool) {
-	symbols, ok := query["symbol"]
-	if !ok || len(query) != 1 || len(symbols) != 1 || symbols[0] == "" {
-		return InternSymbol(query.Get("symbol")), false
-	}
-
-	return InternSymbol(symbols[0]), true
+	symbol := InternSymbol(query.Get("symbol"))
+	return symbol, symbol != "" && hasOnlySingleParams(query, "symbol")
 }
 
 func writeTickerResponse(w http.ResponseWriter, ticker *service.Ticker24hr) error {

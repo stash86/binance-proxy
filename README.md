@@ -107,7 +107,15 @@ This example assumes, that `binance-proxy` is running on the same host as the co
 | `/api/v3/ticker/24hr` | spot | 24hr ticker price change statistics | 2s/100ms (see comments) | Websocket is closed if there is no following request after 2 minutes.  For faster updates, the values for `lastPrice`, `bidPrice`, and `askPrice` are taken from the `bookTicker` which is updated in an interval of 100ms. |
 | `/api/v3/exchangeInfo`, `/fapi/v1/exchangeInfo` | spot/futures | Current exchange trading rules and symbol information | 60s (see comments) | `exchangeInfo` is fetched periodically via REST every 60 seconds. It is not a websocket endpoint but just being cached during runtime. |
 
-> 🚨 Every **other** REST query to an endpoint is being **forwarded** 1:1 to the **API** at <https://api.binance.com> !
+Use `/api/` paths on the Spot listener (default port 8090) and `/fapi/` paths on the Futures listener (default port 8091). A path on the wrong listener returns HTTP 400 with `market_mismatch` before any cache lookup or upstream request.
+
+Only GET requests without a body that use the default JSON and millisecond format can hit these caches. Supply each parameter at most once.
+
+- Klines accept `symbol`, `interval` and an optional `limit` up to 1,000.
+- Depth accepts `symbol` and an optional `limit`. The cache defaults to 20 levels and supports 5–20 on Spot and 5, 10 or 20 on [Futures](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Order-Book).
+- Spot 24-hour ticker accepts only `symbol`. Exchange info accepts no query parameters.
+
+Other requests on the correct listener use rate-limited REST forwarding to the corresponding Binance API. This includes filtered exchange info, `timeZone`, repeated parameters, explicit `X-MBX-TIME-UNIT` headers and [SBE responses](https://github.com/binance/binance-spot-api-docs/blob/master/faqs/sbe_faq.md).
 
 ## 📊 Status Endpoint
 

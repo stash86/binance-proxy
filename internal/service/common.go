@@ -33,6 +33,12 @@ func intervalDuration(interval string) (time.Duration, bool) {
 	return duration, ok
 }
 
+// SupportsKlineInterval reports whether the cache can manage this interval.
+func SupportsKlineInterval(interval string) bool {
+	_, ok := intervalDuration(interval)
+	return ok
+}
+
 type symbolInterval struct {
 	Class    Class
 	Symbol   string

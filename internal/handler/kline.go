@@ -26,7 +26,7 @@ type klineResponse struct {
 	NeedsRefresh bool
 }
 
-func (s *Handler) klines(w http.ResponseWriter, r *http.Request) {
+func (s *Handler) klines(w http.ResponseWriter, r *http.Request, query url.Values) {
 	// Check if API is banned
 	banDetector := service.GetBanDetector()
 	if banDetector != nil && banDetector.IsBanned(s.class) {
@@ -35,7 +35,7 @@ func (s *Handler) klines(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	symbol, interval, limit, ok := parseKlineRequest(r.URL.Query())
+	symbol, interval, limit, ok := parseKlineRequest(query)
 	if !ok {
 		log.Tracef("%s %s@%s kline proxying via REST", s.class, symbol, interval)
 		s.reverseProxy(w, r)
@@ -86,7 +86,7 @@ func (s *Handler) klines(w http.ResponseWriter, r *http.Request) {
 func parseKlineRequest(query url.Values) (symbol, interval string, limit int, ok bool) {
 	symbol = InternSymbol(query.Get("symbol"))
 	interval = InternInterval(query.Get("interval"))
-	if symbol == "" || interval == "" || hasQueryParam(query, "startTime") || hasQueryParam(query, "endTime") {
+	if symbol == "" || !service.SupportsKlineInterval(interval) || !hasOnlySingleParams(query, "symbol", "interval", "limit") {
 		return symbol, interval, 0, false
 	}
 
@@ -101,11 +101,6 @@ func parseKlineRequest(query url.Values) (symbol, interval string, limit int, ok
 	}
 
 	return symbol, interval, limit, true
-}
-
-func hasQueryParam(query url.Values, key string) bool {
-	_, ok := query[key]
-	return ok
 }
 
 func buildKlineResponse(data []*service.Kline, limit int, nowMS int64, includeFake bool) klineResponse {
