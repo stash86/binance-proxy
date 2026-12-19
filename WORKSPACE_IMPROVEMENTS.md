@@ -48,11 +48,11 @@ Reviewed `ac0c0df` on 2026-12-19. This report covers the Go services, HTTP handl
 
 ### BPX-05 · Keep rate-limit deadlines in force across concurrent requests
 
-**Reproduced.** A queued Spot request still reached the mock transport ten seconds into a 30-second block. A queued Futures history request also went out during a block. Separately, a 418 requiring 600 seconds followed by an in-flight 429 requiring one second shortened the block to one second for both markets.
+**Fixed locally on 2026-12-19.** Forwarding and exchange-info refreshes now recheck the market's block after waiting for capacity, matching BPX-04's candle history check. Overlapping responses preserve the latest deadline. `Retry-After` rounds up to whole seconds, while `X-Backoff-Until` and `/status` retain fractional seconds. Connection-error backoff caps at ten minutes before the shift can overflow.
 
-BPX-04 added the check after waiting for capacity in candle history downloads. Apply it to forwarding and exchange-info refreshes too. Keep the latest applicable recovery deadline under the detector lock. Round positive retry durations up to whole seconds. Also cap the backoff exponent before shifting. In a direct test, the 34th consecutive escalation produced a negative duration.
+**Regression coverage.** Queued requests on both markets make zero upstream calls during a block, and skipped refreshes preserve the previous snapshot. A one-second 429 arriving 1.5 seconds into a 600-second ban reports 599 seconds remaining. Tests also cover deadline extensions, subsecond waits and 100 consecutive backoff escalations per market.
 
-`internal/handler/handler.go:204-211` · `internal/handler/handler.go:247-270` · `internal/service/kline.go:203-224` · `internal/service/exchangeinfo.go:144-175` · `internal/service/ban_detector.go:313-348`
+`internal/handler/handler.go:264-280` · `internal/handler/handler.go:313-341` · `internal/service/kline.go:220-236` · `internal/service/exchangeinfo.go:144-169` · `internal/service/ban_detector.go:308-344`
 
 ### BPX-06 · Restrict restart access and drain both listeners
 

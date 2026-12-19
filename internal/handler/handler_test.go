@@ -11,6 +11,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 func TestGetProxyHTTPClientReusesTransport(t *testing.T) {
@@ -50,6 +52,76 @@ func useProxyTestTransport(t *testing.T, transport roundTripperFunc) {
 		client.Transport = original
 		// These serial tests exercise the process-wide detector through the handler.
 		*service.GetBanDetector() = service.BanDetector{}
+	})
+}
+
+func TestReverseProxyRechecksBlockAfterRateWait(t *testing.T) {
+	for class, path := range map[service.Class]string{service.SPOT: "/api/v3/time", service.FUTURES: "/fapi/v1/time"} {
+		t.Run(string(class), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				useProxyTestTransport(t, func(req *http.Request) (*http.Response, error) {
+					calls++
+					return &http.Response{Request: req, StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+				})
+				oldSpot, oldFutures := service.SpotLimiter, service.FuturesLimiter
+				defer func() { service.SpotLimiter, service.FuturesLimiter = oldSpot, oldFutures }()
+				limiter := rate.NewLimiter(rate.Every(10*time.Second), 1)
+				limiter.Allow()
+				service.SpotLimiter, service.FuturesLimiter = limiter, limiter
+
+				// A different request gets a 30-second block one second into this wait.
+				time.AfterFunc(time.Second, func() {
+					service.GetBanDetector().CheckResponse(class, &http.Response{
+						StatusCode: http.StatusTooManyRequests,
+						Header:     http.Header{"Retry-After": {"30"}},
+					}, nil)
+				})
+				h := &Handler{ctx: context.Background(), class: class}
+				w := httptest.NewRecorder()
+				h.Router(w, httptest.NewRequest(http.MethodGet, path, nil))
+				if calls != 0 || w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "21" ||
+					w.Header().Get("Data-Source") != "ban-protection" || w.Body.String() != "{}" {
+					t.Fatalf("expected local backoff, got %d calls, HTTP %d %v %s", calls, w.Code, w.Header(), w.Body)
+				}
+			})
+		})
+	}
+}
+
+func TestReverseProxyLateResponseReportsLongerBlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entered, release := make(chan struct{}), make(chan struct{})
+		useProxyTestTransport(t, func(req *http.Request) (*http.Response, error) {
+			status, retry := http.StatusTeapot, "600"
+			if req.URL.Path == "/api/v3/time" {
+				close(entered)
+				<-release
+				status, retry = http.StatusTooManyRequests, "1"
+			}
+			return &http.Response{Request: req, StatusCode: status,
+				Header: http.Header{"Retry-After": {retry}}, Body: http.NoBody}, nil
+		})
+		h := &Handler{ctx: context.Background(), class: service.SPOT}
+		late, first := httptest.NewRecorder(), httptest.NewRecorder()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.Router(late, httptest.NewRequest(http.MethodGet, "/api/v3/time", nil))
+		}()
+		<-entered
+		until := time.Now().Add(10 * time.Minute)
+		h.Router(first, httptest.NewRequest(http.MethodGet, "/api/v3/ping", nil))
+		time.Sleep(1500 * time.Millisecond)
+		close(release)
+		<-done
+
+		for w, retry := range map[*httptest.ResponseRecorder]string{first: "600", late: "599"} {
+			if w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != retry ||
+				w.Header().Get("X-Backoff-Until") != until.Format(time.RFC3339Nano) {
+				t.Fatalf("expected a %s-second wait until %v, got HTTP %d %v", retry, until, w.Code, w.Header())
+			}
+		}
 	})
 }
 
@@ -193,6 +265,44 @@ func TestRequestAndResponsePath(t *testing.T) {
 	if got := responsePath(nil); got != "" {
 		t.Fatalf("responsePath(nil) = %q, want empty", got)
 	}
+}
+
+func TestBackoffHeadersRoundUpRemainingSeconds(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		bd := service.GetBanDetector()
+		t.Cleanup(func() { *bd = service.BanDetector{} })
+		time.Sleep(125 * time.Millisecond)
+		until := time.Now().Add(2 * time.Second)
+		bd.CheckResponse(service.SPOT, &http.Response{
+			StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"2"}},
+		}, nil)
+		h := &Handler{ctx: context.Background(), class: service.SPOT}
+		status := httptest.NewRecorder()
+		h.Router(status, httptest.NewRequest(http.MethodGet, "/status", nil))
+		if !strings.Contains(status.Body.String(), `"recovery_time":"`+until.Format(time.RFC3339Nano)+`"`) {
+			t.Fatalf("status lost fractional deadline %v: %s", until, status.Body)
+		}
+		for _, tc := range []struct {
+			remaining time.Duration
+			want      string
+		}{
+			{2 * time.Second, "2"},
+			{time.Second + time.Nanosecond, "2"},
+			{time.Second, "1"},
+			{time.Nanosecond, "1"},
+			{0, ""},
+		} {
+			time.Sleep(time.Until(until) - tc.remaining)
+			header := make(http.Header)
+			setBackoffHeaders(header, service.SPOT)
+			if got := header.Get("Retry-After"); got != tc.want {
+				t.Errorf("remaining %v: Retry-After = %q, want %q", tc.remaining, got, tc.want)
+			}
+			if tc.remaining > 0 && header.Get("X-Backoff-Until") != until.Format(time.RFC3339Nano) {
+				t.Errorf("expected exact deadline %v, got %v", until, header)
+			}
+		}
+	})
 }
 
 func TestReturnEmptyResponse(t *testing.T) {

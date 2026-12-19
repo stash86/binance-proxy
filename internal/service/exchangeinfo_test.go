@@ -8,7 +8,48 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"golang.org/x/time/rate"
 )
+
+func TestExchangeInfoRechecksBlockAfterRateWait(t *testing.T) {
+	for _, class := range []Class{SPOT, FUTURES} {
+		t.Run(string(class), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				client := getHTTPClient()
+				oldTransport, oldDetector := client.Transport, globalBanDetector
+				defer func() { client.Transport, globalBanDetector = oldTransport, oldDetector }()
+				globalBanDetector = &BanDetector{}
+				calls := 0
+				client.Transport = klineTestTransport(func(req *http.Request) (*http.Response, error) {
+					calls++
+					return &http.Response{Request: req, StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody}, nil
+				})
+				oldSpot, oldFutures := SpotLimiter, FuturesLimiter
+				defer func() { SpotLimiter, FuturesLimiter = oldSpot, oldFutures }()
+				limiter := rate.NewLimiter(rate.Every(2*time.Second), 20)
+				limiter.AllowN(time.Now(), 20)
+				SpotLimiter, FuturesLimiter = limiter, limiter
+
+				srv := NewExchangeInfoSrv(context.Background(), newSymbolInterval(class, "", ""))
+				defer srv.Stop()
+				const previous = `{"symbols":[{"symbol":"BTCUSDT"}]}`
+				srv.exchangeInfo = []byte(previous)
+				srv.initDone()
+				bd := GetBanDetector()
+				time.AfterFunc(time.Second, func() {
+					bd.CheckResponse(class, &http.Response{StatusCode: http.StatusTooManyRequests}, nil)
+				})
+				if err := srv.refreshExchangeInfo(); err != nil {
+					t.Fatalf("skipping a blocked refresh should not trigger retries: %v", err)
+				}
+				if got := srv.GetExchangeInfo(); calls != 0 || !bd.IsBanned(class) || string(got) != previous {
+					t.Fatalf("expected previous snapshot during block, got %d calls and %q", calls, got)
+				}
+			})
+		})
+	}
+}
 
 func TestExchangeInfoPublishesSuccessBeforeWeightBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {

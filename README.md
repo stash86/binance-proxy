@@ -181,8 +181,10 @@ The status endpoint provides comprehensive information about the proxy service:
 | `error_rate` | Percentage of requests that resulted in errors |
 | `last_error` | Most recent error message (if any) |
 | `last_error_at` | Timestamp of the most recent error |
-| `banned` | Whether the API is currently banned by Binance |
-| `recovery_time` | Expected recovery time if banned |
+| `banned` | Whether this market's REST requests are paused by an upstream limit, local weight threshold or repeated connection errors |
+| `recovery_time` | Latest active deadline for this market in RFC 3339 format, or `null` when requests can proceed |
+
+Spot and Futures track pauses independently. Forwarded requests, candle downloads and exchange-info refreshes recheck the pause after waiting for rate-limit capacity. An in-flight response can extend a pause but cannot shorten it. During a pause, blocked requests receive HTTP 429 with `Retry-After` rounded up to whole seconds and the exact deadline in `X-Backoff-Until`.
 
 ### 🔧 Usage Examples
 

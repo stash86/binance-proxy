@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strings"
@@ -65,6 +66,69 @@ func TestCheckResponseExplicitBanTakesPrecedenceOverWeightLimit(t *testing.T) {
 	remaining := time.Until(until)
 	if remaining < 9*time.Minute || remaining > 10*time.Minute {
 		t.Fatalf("ban duration = %v, want close to 10 minutes", remaining)
+	}
+}
+
+func TestCheckResponseKeepsLatestDeadline(t *testing.T) {
+	for _, class := range []Class{SPOT, FUTURES} {
+		t.Run(string(class), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				bd := &BanDetector{}
+				until := time.Now().Add(10 * time.Minute)
+				bd.CheckResponse(class, &http.Response{
+					StatusCode: http.StatusTeapot, Header: http.Header{"Retry-After": {"600"}},
+				}, nil)
+				time.Sleep(time.Second)
+				// Other requests were already in flight when the 418 arrived.
+				for _, resp := range []*http.Response{
+					{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"1"}}},
+					{StatusCode: http.StatusForbidden},
+					{StatusCode: http.StatusOK, Header: http.Header{"X-Mbx-Used-Weight-1m": {"2300"}}},
+				} {
+					if limited := bd.CheckResponse(class, resp, nil); limited != (resp.StatusCode != http.StatusOK) {
+						t.Errorf("unexpected limit result for HTTP %d", resp.StatusCode)
+					}
+					if banned, got := bd.GetBanStatus(class); !banned || !got.Equal(until) {
+						t.Errorf("HTTP %d changed deadline to %v, want %v", resp.StatusCode, got, until)
+					}
+				}
+				for range 5 {
+					bd.CheckResponse(class, nil, errors.New("connection refused"))
+				}
+				if banned, got := bd.GetBanStatus(class); !banned || !got.Equal(until) {
+					t.Errorf("connection errors changed deadline to %v, want %v", got, until)
+				}
+				// A later deadline must still extend the pause.
+				bd.CheckResponse(class, &http.Response{
+					StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {"600"}},
+				}, nil)
+				time.Sleep(time.Until(until))
+				if !bd.IsBanned(class) {
+					t.Fatal("block expired at the original deadline")
+				}
+				time.Sleep(time.Second)
+				if bd.IsBanned(class) {
+					t.Fatal("block remained after the extended deadline")
+				}
+			})
+		})
+	}
+}
+
+func TestExponentialBackoffSaturates(t *testing.T) {
+	bd := &BanDetector{}
+	for _, class := range []Class{SPOT, FUTURES} {
+		want := 2 * time.Second
+		for i := 1; i <= 100; i++ {
+			if got := bd.getExponentialBackoff(class); got != want {
+				t.Fatalf("%s escalation %d = %v, want %v", class, i, got, want)
+			}
+			want = min(2*want, 10*time.Minute)
+		}
+		bd.resetBackoffCount(class)
+		if got := bd.getExponentialBackoff(class); got != 2*time.Second {
+			t.Fatalf("%s first delay after reset = %v", class, got)
+		}
 	}
 }
 

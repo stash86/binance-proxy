@@ -123,25 +123,19 @@ func (bd *BanDetector) CheckResponse(class Class, resp *http.Response, err error
 				banUntil = bodyBanUntil
 			}
 			if banUntil.IsZero() {
-				// If both methods fail, use 10 minutes default
 				banUntil = now.Add(10 * time.Minute)
-				log.Errorf("%s API IP banned (418), no expiry found, suspending requests for 10 minutes until %v", class, banUntil)
-			} else {
-				log.Errorf("%s API IP banned (418), suspending requests until %v", class, banUntil)
 			}
 			bd.setBanned(class, banUntil)
+			log.Errorf("%s API IP banned (418), suspending requests until %v", class, bd.getRecoveryTime(class))
 			bd.resetBackoffCount(class) // Reset backoff on explicit ban
 			return true
 		case http.StatusTooManyRequests:
 			banUntil := retryAfterUntil
 			if banUntil.IsZero() {
-				// Fallback to 1 minute default
-				banUntil = now.Add(1 * time.Minute)
-				log.Warnf("%s API rate limited (429), no Retry-After header, suspending requests for 1 minute until %v", class, banUntil)
-			} else {
-				log.Warnf("%s API rate limited (429), suspending requests until %v", class, banUntil)
+				banUntil = now.Add(time.Minute)
 			}
 			bd.setBanned(class, banUntil)
+			log.Warnf("%s API rate limited (429), suspending requests until %v", class, bd.getRecoveryTime(class))
 			bd.resetBackoffCount(class) // Reset backoff on explicit rate limit
 			return true
 		case http.StatusForbidden:
@@ -170,7 +164,7 @@ func (bd *BanDetector) CheckResponse(class Class, resp *http.Response, err error
 			backoffDuration := bd.getExponentialBackoff(class)
 			bd.setBanned(class, now.Add(backoffDuration))
 			bd.resetErrorCount(class)
-			log.Warnf("%s API connection issues detected (%d errors), suspending requests for %v until %v", class, errorCount, backoffDuration, bd.getRecoveryTime(class))
+			log.Warnf("%s API connection issues detected (%d errors), suspending requests until %v", class, errorCount, bd.getRecoveryTime(class))
 			return true
 		}
 	}
@@ -312,23 +306,17 @@ func parseWeightHeader(resp *http.Response) (int, bool) {
 }
 
 func (bd *BanDetector) getExponentialBackoff(class Class) time.Duration {
-	var backoffCount int
+	count := &bd.futuresBackoffCount
 	if class == SPOT {
-		bd.spotBackoffCount++
-		backoffCount = bd.spotBackoffCount
-	} else {
-		bd.futuresBackoffCount++
-		backoffCount = bd.futuresBackoffCount
+		count = &bd.spotBackoffCount
 	}
 
-	// Exponential backoff: 2^n seconds, max 10 minutes
-	duration := time.Duration(1<<uint(backoffCount)) * time.Second
-	maxDuration := 10 * time.Minute
-	if duration > maxDuration {
-		duration = maxDuration
+	// 2^9 seconds is the last doubling below the ten-minute ceiling.
+	if *count >= 9 {
+		return 10 * time.Minute
 	}
-
-	return duration
+	*count++
+	return time.Second << *count
 }
 
 func (bd *BanDetector) resetBackoffCount(class Class) {
@@ -339,7 +327,12 @@ func (bd *BanDetector) resetBackoffCount(class Class) {
 	}
 }
 
+// Called with bd.mu held. Responses can finish out of order, so keep the
+// latest deadline across exchange limits, weight throttles and connection errors.
 func (bd *BanDetector) setBanned(class Class, recoveryTime time.Time) {
+	if recoveryTime.Before(bd.getRecoveryTime(class)) {
+		return
+	}
 	if class == SPOT {
 		bd.spotBanned = true
 		bd.spotRecoveryTime = recoveryTime

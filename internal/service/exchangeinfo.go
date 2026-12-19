@@ -163,6 +163,10 @@ func (s *ExchangeInfoSrv) refreshExchangeInfo() error {
 	if err := s.ctx.Err(); err != nil {
 		return err
 	}
+	// Another request may have triggered a block while we waited for capacity.
+	if banDetector.IsBanned(s.si.Class) {
+		return nil
+	}
 
 	// Use pooled HTTP client instead of http.Get()
 	client := getHTTPClient()

@@ -268,12 +268,13 @@ func setBackoffHeaders(header http.Header, class service.Class) {
 
 	if bd := service.GetBanDetector(); bd != nil {
 		if banned, until := bd.GetBanStatus(class); banned {
-			secs := int(time.Until(until).Seconds())
-			if secs < 1 {
-				secs = 30
+			remaining := time.Until(until)
+			secs := remaining / time.Second
+			if remaining%time.Second > 0 {
+				secs++
 			}
-			header.Set("Retry-After", fmt.Sprintf("%d", secs))
-			header.Set("X-Backoff-Until", until.Format(time.RFC3339))
+			header.Set("Retry-After", fmt.Sprintf("%d", max(1, secs)))
+			header.Set("X-Backoff-Until", until.Format(time.RFC3339Nano))
 		}
 	}
 }
@@ -311,7 +312,7 @@ func (s *Handler) reverseProxy(w http.ResponseWriter, r *http.Request) {
 
 	// Check if API is banned
 	banDetector := service.GetBanDetector()
-	if banDetector != nil && banDetector.IsBanned(s.class) {
+	if banDetector != nil {
 		banned, recoveryTime := banDetector.GetBanStatus(s.class)
 		if banned {
 			msg := fmt.Sprintf("%s API is banned, returning empty response. Recovery time: %v", s.class, recoveryTime)
@@ -331,6 +332,11 @@ func (s *Handler) reverseProxy(w http.ResponseWriter, r *http.Request) {
 	if err := service.RateWait(s.ctx, s.class, r.Method, r.URL.Path, r.URL.Query()); err != nil {
 		logcache.LogOncePerDuration("warn", fmt.Sprintf("%s rate wait failed: %v", s.class, err))
 		http.Error(w, "Service unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	// Another request may have triggered a block while we waited for capacity.
+	if banDetector != nil && banDetector.IsBanned(s.class) {
+		s.returnEmptyResponse(w, r)
 		return
 	}
 
@@ -532,7 +538,7 @@ func (s *Handler) status(w http.ResponseWriter) {
 	}
 
 	if isBanned {
-		response["ban_info"].(map[string]interface{})["recovery_time"] = recoveryTime.Format(time.RFC3339)
+		response["ban_info"].(map[string]interface{})["recovery_time"] = recoveryTime.Format(time.RFC3339Nano)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
