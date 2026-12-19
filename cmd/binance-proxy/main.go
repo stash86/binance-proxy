@@ -170,8 +170,8 @@ type Config struct {
 var (
 	config    Config
 	parser           = flags.NewParser(&config, flags.Default)
-	Version   string = "1.0.5"
-	Buildtime string = "2026-06-30"
+	Version   string = "1.0.6"
+	Buildtime string = "2026-12-19"
 )
 
 func main() {
