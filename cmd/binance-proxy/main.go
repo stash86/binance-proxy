@@ -170,7 +170,7 @@ type Config struct {
 var (
 	config    Config
 	parser           = flags.NewParser(&config, flags.Default)
-	Version   string = "1.0.6"
+	Version   string = "1.0.7"
 	Buildtime string = "2026-12-19"
 )
 
