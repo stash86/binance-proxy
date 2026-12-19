@@ -39,7 +39,7 @@ docker run --rm -d stash86/binance-proxy:latest
 
 ## ⚒️ Installing from source
 
-First of all, [download](https://golang.org/dl/) and install **Go**. Version `1.26.4` or higher is required.
+[Install Go 1.26.12](https://go.dev/dl/) to match the toolchain used by CI, Docker and release builds.
 
 Installation is done by using the [`go install`](https://golang.org/cmd/go/#hdr-Compile_and_install_packages_and_dependencies) command and rename installed binary in `$GOPATH/bin`:
 
