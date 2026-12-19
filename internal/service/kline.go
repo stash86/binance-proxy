@@ -48,6 +48,11 @@ func (k *Kline) IsCurrent(nowMS int64) bool {
 		(nowMS <= k.CloseTime || k.IsFinal)
 }
 
+// Binance close times are inclusive, including for variable-length months.
+func (k *Kline) immediatelyFollows(previous *Kline) bool {
+	return k.OpenTime > previous.OpenTime && k.OpenTime == previous.CloseTime+1
+}
+
 type KlinesSrv struct {
 	rw sync.RWMutex
 
@@ -289,9 +294,18 @@ func (s *KlinesSrv) initKlineData(ctx context.Context) {
 			}
 			continue
 		}
+		// Reject the entire download if any row breaks continuity. A live
+		// update to the last candle cannot repair a gap inside the history.
+		validHistory := klinesList.Len() > 0
+		var previous *Kline
 		for item := klinesList.Front(); item != nil; item = item.Next() {
 			k := item.Value.(*Kline)
+			if k.CloseTime < k.OpenTime || (previous != nil && !k.immediatelyFollows(previous)) {
+				validHistory = false
+				break
+			}
 			k.IsFinal = k.CloseTime < fetchStarted.UnixMilli()
+			previous = k
 		}
 		s.rw.Lock()
 		if ctx.Err() == nil {
@@ -299,7 +313,7 @@ func (s *KlinesSrv) initKlineData(ctx context.Context) {
 			// reveals a gap, count the wait from receipt of this snapshot.
 			now := time.Now()
 			s.retryHistoryAt = now.Add(s.historyDelay.NextDelayWithJitter())
-			if klinesList.Len() > 0 {
+			if validHistory {
 				s.klinesList = klinesList
 				s.klinesArr = klinesFromList(klinesList)
 				s.historyAt = now
@@ -344,7 +358,7 @@ func (s *KlinesSrv) wsHandler(ctx context.Context, event interface{}) {
 			s.rw.Unlock()
 			return
 		}
-		if k.OpenTime > last.OpenTime && (k.OpenTime != last.CloseTime+1 || !last.IsFinal) {
+		if k.OpenTime > last.OpenTime && (!k.immediatelyFollows(last) || !last.IsFinal) {
 			// A gap or missed final update starts a new recovery only if the
 			// previous snapshot had already been confirmed.
 			s.clearKlineListLocked(!s.lastUpdate.IsZero())

@@ -74,11 +74,11 @@ Reviewed `ac0c0df` on 2026-12-19. This report covers the Go services, HTTP handl
 
 ### BPX-08 · Check continuity inside downloaded history
 
-**Reproduced.** A one-minute REST series containing only rows at T−2 minutes and T became `fresh` after a newer event for T. The missing minute was still absent in the response. The current checks only compare incoming events with the last row.
+**Fixed locally on 2026-12-19.** Spot and Futures now check every downloaded candle before caching history. Each candle must open one millisecond after the previous close. The proxy discards the entire download on a gap, overlap, duplicate, reversed row or close before open. Requests use the existing REST fallback while BPX-07 limits retries. See [candle recovery](docs/candle-recovery.md).
 
-Validate order and adjacency before publishing a snapshot. Use the preceding close time plus one millisecond so calendar months work. Treat gaps, duplicates and reversed rows as incomplete history, with bounded repair and REST fallback. Keep genuinely short, contiguous histories usable.
+**Regression coverage.** A newer event for T can no longer make a series containing only T−2 minutes and T appear `fresh`. Both markets reject repeated invalid downloads and resume cached reads after complete history and a newer event arrive. A three-candle monthly history spanning leap-year February remains usable.
 
-`internal/service/kline.go:250-262` · `internal/service/kline.go:295-315` · `internal/service/kline_status.go:80-90`
+`internal/service/kline.go:51-54` · `internal/service/kline.go:297-321` · `internal/service/kline.go:361-367` · `internal/service/kline_recovery_test.go:491-586`
 
 ### BPX-09 · Generate synthetic candles only for the current interval
 

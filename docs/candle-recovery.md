@@ -4,6 +4,13 @@ The spot and futures kline endpoints use the WebSocket cache only after REST
 history has loaded and a newer, valid Binance kline event has arrived. Otherwise
 they use the existing rate-limited REST forwarding path.
 
+The cache accepts short histories, including a single candle. Each candle must
+close at or after its open, and each following candle must open exactly one
+millisecond after the preceding close. This works for calendar months of
+different lengths. A gap, overlap, duplicate or reversed row causes the proxy
+to discard the entire download and retry. Forwarded REST responses pass through
+unchanged by this check.
+
 A cached series becomes unavailable when:
 
 - No accepted WebSocket update has arrived for more than 15 seconds, or the
@@ -30,7 +37,8 @@ Connection and history retries use separate delays. Both grow through 2, 4, 8,
 16, 32, and 60 seconds, with each wait randomly chosen between half and all of
 that delay. Connection retries reset after a minute of continuously healthy
 delivery. Each series uses one history retry sequence for transient failures,
-empty responses and snapshots that leave a gap before the incoming candle.
+empty or discontinuous histories and snapshots that leave a gap before the
+incoming candle.
 After empty or unusable history, the next valid event after the delay triggers
 another download. A newer event that confirms the history can restore the cache
 immediately. Only that confirmation resets the history retry delay.

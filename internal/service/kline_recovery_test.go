@@ -487,3 +487,100 @@ func TestKlineRepairNeedsFinalUpdateAfterClose(t *testing.T) {
 		}
 	})
 }
+
+func TestKlineHistoryRejectsDiscontinuities(t *testing.T) {
+	for _, class := range []Class{SPOT, FUTURES} {
+		t.Run(string(class), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				open := time.Now().UnixMilli()
+				first, _, _ := klineFromWSEvent(newFuturesKlineEvent(open-120000, "90"))
+				previous, _, _ := klineFromWSEvent(newFuturesKlineEvent(open-60000, "95"))
+				current, _, _ := klineFromWSEvent(newFuturesKlineEvent(open, "100"))
+				overlap := *previous
+				overlap.CloseTime++
+				invalid := *current
+				invalid.CloseTime = open - 1
+
+				for _, tc := range []struct {
+					name string
+					rows []*Kline
+				}{
+					{"missing minute", []*Kline{first, current}},
+					{"duplicate", []*Kline{first, previous, previous, current}},
+					{"reversed", []*Kline{previous, first, current}},
+					{"overlap", []*Kline{first, &overlap, current}},
+					{"close before open", []*Kline{previous, &invalid}},
+				} {
+					srv := NewKlinesSrv(context.Background(), newSymbolInterval(class, "BTCUSDT", "1m"))
+					defer srv.Stop()
+					calls := 0
+					useKlineTestREST(t, func(req *http.Request) (*http.Response, error) {
+						calls++
+						if calls <= 2 {
+							return klineRESTResponse(t, req, tc.rows...), nil
+						}
+						return klineRESTResponse(t, req, first, previous, current), nil
+					})
+
+					srv.wsHandler(srv.ctx, newFuturesKlineEvent(open, "101"))
+					delay := time.Until(srv.retryHistoryAt)
+					if delay < time.Second || delay > 2*time.Second {
+						t.Fatalf("%s: first retry delay = %s", tc.name, delay)
+					}
+					time.Sleep(delay - time.Millisecond)
+					srv.wsHandler(srv.ctx, newFuturesKlineEvent(open, "102"))
+					status := srv.klineStatus(time.Now())
+					if calls != 1 || status.Reason != "no_history" || !srv.historyAt.IsZero() {
+						t.Fatalf("%s: invalid history accepted or retried early, calls=%d status=%+v", tc.name, calls, status)
+					}
+
+					time.Sleep(time.Millisecond)
+					srv.wsHandler(srv.ctx, newFuturesKlineEvent(open, "103"))
+					delay = time.Until(srv.retryHistoryAt)
+					if calls != 2 || delay < 2*time.Second || delay > 4*time.Second || srv.GetKlines() != nil {
+						t.Fatalf("%s: expected REST fallback during repair, calls=%d delay=%s", tc.name, calls, delay)
+					}
+					time.Sleep(time.Until(srv.retryHistoryAt))
+					srv.wsHandler(srv.ctx, newFuturesKlineEvent(open, "104"))
+					if calls != 3 || srv.klineStatus(time.Now()).Reason != "awaiting_ws_event" {
+						t.Fatalf("%s: repaired history did not wait for confirmation", tc.name)
+					}
+					time.Sleep(time.Millisecond)
+					srv.wsHandler(srv.ctx, newFuturesKlineEvent(open, "105"))
+					got := srv.GetKlines()
+					if len(got) != 3 || got[1].OpenTime != previous.OpenTime || got[2].Close != "105" {
+						t.Fatalf("%s: unexpected recovered history: %+v", tc.name, got)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestKlineHistoryAcceptsShortMonthlySeries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewKlinesSrv(context.Background(), newSymbolInterval(SPOT, "BTCUSDT", "1M"))
+		defer srv.Stop()
+		march := time.Date(2000, time.March, 1, 0, 0, 0, 0, time.UTC)
+		time.Sleep(time.Until(march))
+		var rows []*Kline
+		for offset := -2; offset <= 0; offset++ {
+			rows = append(rows, &Kline{
+				OpenTime:  march.AddDate(0, offset, 0).UnixMilli(),
+				CloseTime: march.AddDate(0, offset+1, 0).UnixMilli() - 1,
+			})
+		}
+		useKlineTestREST(t, func(req *http.Request) (*http.Response, error) {
+			return klineRESTResponse(t, req, rows...), nil
+		})
+		srv.initKlineData(srv.ctx)
+		time.Sleep(time.Millisecond)
+		srv.wsHandler(srv.ctx, &spot.WsKlineEvent{Time: time.Now().UnixMilli(), Kline: spot.WsKline{
+			StartTime: rows[2].OpenTime, EndTime: rows[2].CloseTime, Close: "105",
+		}})
+		got := srv.GetKlines()
+		if len(got) != 3 || !got[1].IsFinal || got[2].Close != "105" {
+			t.Fatalf("short history spanning leap February was rejected: %+v", got)
+		}
+	})
+}
